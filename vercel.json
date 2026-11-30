@@ -8,11 +8,6 @@
     "api/cron/transactional-emails.js": { "maxDuration": 30 },
     "api/cron/multichannel-notifications.js": { "maxDuration": 30 }
   },
-  "crons": [
-    { "path": "/api/cron/scheduled-deliveries", "schedule": "*/5 * * * *" },
-    { "path": "/api/cron/transactional-emails", "schedule": "*/5 * * * *" },
-    { "path": "/api/cron/multichannel-notifications", "schedule": "*/5 * * * *" }
-  ],
   "redirects": [
     {
       "source": "/",

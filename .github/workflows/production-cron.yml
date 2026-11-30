@@ -1,0 +1,31 @@
+name: Production operational cron
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: digitrans-production-cron
+  cancel-in-progress: false
+
+jobs:
+  dispatch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Process scheduled deliveries
+        run: curl --fail-with-body --silent --show-error --retry 2 --max-time 45 -H "Authorization: Bearer $CRON_SECRET" https://www.digitransdelivery.com/api/cron/scheduled-deliveries
+        env:
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+      - name: Process transactional email
+        run: curl --fail-with-body --silent --show-error --retry 2 --max-time 45 -H "Authorization: Bearer $CRON_SECRET" https://www.digitransdelivery.com/api/cron/transactional-emails
+        env:
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+      - name: Process multichannel notifications
+        run: curl --fail-with-body --silent --show-error --retry 2 --max-time 45 -H "Authorization: Bearer $CRON_SECRET" https://www.digitransdelivery.com/api/cron/multichannel-notifications
+        env:
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}

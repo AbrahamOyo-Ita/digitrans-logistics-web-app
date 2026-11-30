@@ -113,8 +113,9 @@ test('vercel.json uses modern cleanUrls routing with real 404 support, 301 redir
   );
   assert.ok(previewNoindexHeader, 'Missing X-Robots-Tag noindex header for *.vercel.app preview hosts');
 
-  const cronSchedules = new Map((cfg.crons || []).map((cron) => [cron.path, cron.schedule]));
-  assert.equal(cronSchedules.get('/api/cron/scheduled-deliveries'), '*/5 * * * *', 'Scheduled jobs must enter dispatch within a five-minute operational window');
-  assert.equal(cronSchedules.get('/api/cron/transactional-emails'), '*/5 * * * *', 'Transactional email retries must not wait until the next day');
-  assert.equal(cronSchedules.get('/api/cron/multichannel-notifications'), '*/5 * * * *', 'Multichannel notification retries must run within the operational window');
+  assert.deepEqual(cfg.crons||[],[], 'Hobby deployments must use the authenticated GitHub operational scheduler');
+  const workflow=await fs.readFile(new URL('../.github/workflows/production-cron.yml',import.meta.url),'utf8');
+  assert.match(workflow,/cron: "\*\/5 \* \* \* \*"/,'Operational jobs must run within a five-minute window');
+  for(const endpoint of ['scheduled-deliveries','transactional-emails','multichannel-notifications'])assert.match(workflow,new RegExp(`/api/cron/${endpoint}`));
+  assert.match(workflow,/Authorization: Bearer \$CRON_SECRET/,'Operational jobs must authenticate with the shared cron secret');
 });
