@@ -23,10 +23,19 @@ export async function assertApplicationReady({env=process.env,migrationsLoader=l
     throw new Error('DigiTrans database migrations are not recorded. Review the migration plan and apply the checked-in migrations to the intended target before starting the API.');
   }
   const records=new Map(applied.rows.map(row=>[row.version,row]));
+  let supabaseHistory=new Set();
+  try{
+    const history=await query('SELECT version FROM supabase_migrations.schema_migrations');
+    supabaseHistory=new Set(history.rows.map(row=>String(row.version)));
+  }catch{}
   for(const migration of expected){
     const record=records.get(migration.version);
     const acceptedChecksums=new Set([migration.checksum,...(Array.isArray(legacyChecksums[migration.version])?legacyChecksums[migration.version]:[legacyChecksums[migration.version]]).filter(Boolean)]);
-    if(!record||record.filename!==migration.filename||!acceptedChecksums.has(record.checksum)){
+    const checksumRecorded=record&&record.filename===migration.filename&&acceptedChecksums.has(record.checksum);
+    // Supabase CLI records an immutable migration version in its own ledger.
+    // Accept that ledger for migrations applied through the authenticated CLI;
+    // retain checksum enforcement whenever our richer ledger row exists.
+    if(record?!checksumRecorded:!supabaseHistory.has(migration.version)){
       throw new Error(`DigiTrans database migration ${migration.version} is missing or has a different checksum. Start the API only after the reviewed migration set is applied.`);
     }
   }

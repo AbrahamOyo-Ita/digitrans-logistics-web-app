@@ -11,3 +11,5 @@ data/*.db
 data/*.db-*
 uploads/
 .vercel
+.env*
+supabase/.temp/

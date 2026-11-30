@@ -55,7 +55,7 @@ test('account email templates reject unsafe action schemes and unknown template 
 test('successful payment email uses its own illustration, safe tracking link, amount and text fallback',()=>{
   const message=createTransactionalEmailTemplate({
     eventType:'payment_confirmed',name:'Amina Example',baseUrl:appUrl,
-    payload:{paymentReference:'PAY-TEST-1',serviceType:'delivery',serviceReference:'DT-20261116-ABC',amount:12500},
+    payload:{paymentReference:'PAY-TEST-1',serviceType:'delivery',serviceReference:'DT-20261116-ABC',amount:1250000},
   });
   assert.match(message.subject,/Payment confirmed/);
   assert.match(message.html,/payment-confirmed\.jpg/);
@@ -78,7 +78,7 @@ test('delivery lifecycle email adapts its copy and illustration for completion a
 });
 
 test('market run estimate and waybill dispatch templates link to the relevant customer experience',()=>{
-  const market=createTransactionalEmailTemplate({eventType:'market_run_status',baseUrl:appUrl,payload:{reference:'MR-1',status:'awaiting_customer_approval',finalTotal:18500}});
+  const market=createTransactionalEmailTemplate({eventType:'market_run_status',baseUrl:appUrl,payload:{reference:'MR-1',status:'awaiting_customer_approval',finalTotal:1850000}});
   assert.match(market.subject,/estimate is ready/i);
   assert.match(market.html,/market-run\.jpg/);
   assert.match(market.html,/₦18,500/);

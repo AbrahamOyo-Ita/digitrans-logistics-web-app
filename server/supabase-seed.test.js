@@ -10,6 +10,12 @@ const files=[
   fileURLToPath(new URL('../supabase/migrations/202611160002_payment_atomicity.sql',import.meta.url)),
   fileURLToPath(new URL('../supabase/migrations/202611160003_transactional_email_outbox.sql',import.meta.url)),
   fileURLToPath(new URL('../supabase/migrations/202611220001_admin_invites_rbac_audit.sql',import.meta.url)),
+  fileURLToPath(new URL('../supabase/migrations/202611300001_kobo_financial_standard.sql',import.meta.url)),
+  fileURLToPath(new URL('../supabase/migrations/202611300002_distributed_rate_limits.sql',import.meta.url)),
+  fileURLToPath(new URL('../supabase/migrations/202611300003_rider_offline_idempotency.sql',import.meta.url)),
+  fileURLToPath(new URL('../supabase/migrations/202611300004_zone_route_matrix.sql',import.meta.url)),
+  fileURLToPath(new URL('../supabase/migrations/202611300005_vendor_bulk_billing.sql',import.meta.url)),
+  fileURLToPath(new URL('../supabase/migrations/202611300006_multichannel_notification_outbox.sql',import.meta.url)),
 ];
 const seedPath=fileURLToPath(new URL('../supabase/seed.sql',import.meta.url));
 
@@ -54,7 +60,7 @@ test('Supabase seed is idempotent and creates authorization catalogues without d
   const zoneStats=await db.query(`SELECT count(*)::int AS total, count(*) FILTER (WHERE active=1)::int AS active_count FROM public.service_zones`);
   assert.deepEqual(zoneStats.rows,[{total:12,active_count:12}]);
   const pricingRow=await db.query(`SELECT version,base_fee,per_km,min_fee,student_flat,vendor_discount_pct,market_runs_fee FROM public.pricing_versions`);
-  assert.deepEqual(pricingRow.rows,[{version:'Calabar Standard v1.0',base_fee:500,per_km:250,min_fee:1000,student_flat:500,vendor_discount_pct:10,market_runs_fee:1500}]);
+  assert.deepEqual(pricingRow.rows,[{version:'Calabar Standard v1.0',base_fee:50000,per_km:25000,min_fee:100000,student_flat:50000,vendor_discount_pct:10,market_runs_fee:150000}]);
   const wbCount=await db.query(`SELECT count(*)::int AS total FROM public.waybill_pricing`);
   assert.equal(wbCount.rows[0].total,12);
   const settingsRows=await db.query(`SELECT key,value FROM public.system_settings`);

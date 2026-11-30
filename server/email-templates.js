@@ -1,5 +1,6 @@
 import {ADMIN_ROLE_LABELS} from '../shared/roles.js';
 import {SITE} from '../shared/site.js';
+import {formatKobo} from '../shared/money.js';
 
 const BRAND=SITE.brandName;
 const SUPPORT_EMAIL=SITE.email;
@@ -30,7 +31,7 @@ function readableStatus(value){
 function amountLabel(value){
  const amount=Number(value);
  if(!Number.isSafeInteger(amount)||amount<0)return '';
- return `₦${amount.toLocaleString('en-NG')}`;
+ return formatKobo(amount);
 }
 function scheduledLabel(value){
  if(!value)return '';

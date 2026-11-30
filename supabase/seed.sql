@@ -78,23 +78,32 @@ INSERT INTO public.service_zones(id,name,description,active,supported_services) 
  ('zone-12','Anantigha & Ikot Ishie','DigiTrans delivery service area in Anantigha & Ikot Ishie, Calabar',1,'local,market_runs')
 ON CONFLICT (id) DO UPDATE SET name=EXCLUDED.name,description=EXCLUDED.description,active=EXCLUDED.active,supported_services=EXCLUDED.supported_services;
 
+-- Operational fallback matrix used when street-level coordinates are absent.
+-- Distances are deliberately editable by pricing administrators and are
+-- snapshotted into each delivery's fare breakdown.
+INSERT INTO public.zone_route_rates(id,origin_zone_id,destination_zone_id,distance_km)
+SELECT 'zrr-'||a.id||'-'||b.id,a.id,b.id,
+  CASE WHEN a.id=b.id THEN 3.00 ELSE 3.00+(abs(substring(a.id from 6)::int-substring(b.id from 6)::int)*0.75) END
+FROM public.service_zones a CROSS JOIN public.service_zones b
+ON CONFLICT(origin_zone_id,destination_zone_id) DO NOTHING;
+
 INSERT INTO public.pricing_versions(id,version,base_fee,per_km,min_fee,student_flat,vendor_discount_pct,scheduled_surcharge,special_charge,rider_commission_pct,market_runs_fee) VALUES
- ('pricing-calabar-v1','Calabar Standard v1.0',500,250,1000,500,10,300,0,25,1500)
+ ('pricing-calabar-v1','Calabar Standard v1.0',50000,25000,100000,50000,10,30000,0,25,150000)
 ON CONFLICT (id) DO NOTHING;
 
 INSERT INTO public.waybill_pricing(id,origin,destination,weight_band,price,category) VALUES
- ('wb-cal-ph-b5','Calabar','Port Harcourt','below_5kg',1500,'general'),
- ('wb-cal-ph-5_10','Calabar','Port Harcourt','5_10kg',3000,'general'),
- ('wb-cal-ph-a10','Calabar','Port Harcourt','above_10kg',4500,'general'),
- ('wb-ph-cal-b5','Port Harcourt','Calabar','below_5kg',1500,'general'),
- ('wb-ph-cal-5_10','Port Harcourt','Calabar','5_10kg',3000,'general'),
- ('wb-ph-cal-a10','Port Harcourt','Calabar','above_10kg',4500,'general'),
- ('wb-cal-obd-b5','Calabar','Obudu','below_5kg',1500,'general'),
- ('wb-cal-obd-5_10','Calabar','Obudu','5_10kg',3000,'general'),
- ('wb-cal-obd-a10','Calabar','Obudu','above_10kg',4500,'general'),
- ('wb-obd-cal-b5','Obudu','Calabar','below_5kg',1500,'general'),
- ('wb-obd-cal-5_10','Obudu','Calabar','5_10kg',3000,'general'),
- ('wb-obd-cal-a10','Obudu','Calabar','above_10kg',4500,'general')
+ ('wb-cal-ph-b5','Calabar','Port Harcourt','below_5kg',150000,'general'),
+ ('wb-cal-ph-5_10','Calabar','Port Harcourt','5_10kg',300000,'general'),
+ ('wb-cal-ph-a10','Calabar','Port Harcourt','above_10kg',450000,'general'),
+ ('wb-ph-cal-b5','Port Harcourt','Calabar','below_5kg',150000,'general'),
+ ('wb-ph-cal-5_10','Port Harcourt','Calabar','5_10kg',300000,'general'),
+ ('wb-ph-cal-a10','Port Harcourt','Calabar','above_10kg',450000,'general'),
+ ('wb-cal-obd-b5','Calabar','Obudu','below_5kg',150000,'general'),
+ ('wb-cal-obd-5_10','Calabar','Obudu','5_10kg',300000,'general'),
+ ('wb-cal-obd-a10','Calabar','Obudu','above_10kg',450000,'general'),
+ ('wb-obd-cal-b5','Obudu','Calabar','below_5kg',150000,'general'),
+ ('wb-obd-cal-5_10','Obudu','Calabar','5_10kg',300000,'general'),
+ ('wb-obd-cal-a10','Obudu','Calabar','above_10kg',450000,'general')
 ON CONFLICT (id) DO NOTHING;
 
 INSERT INTO public.faqs(id,question,answer,category,sort_order) VALUES

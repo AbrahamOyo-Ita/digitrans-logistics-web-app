@@ -13,20 +13,23 @@ export async function getActivePricing() {
 }
 
 export async function calculateDeliveryFee(
-  { pickupLat, pickupLng, dropoffLat, dropoffLng, timing, isStudent, isVendor, zone }
+  { pickupLat, pickupLng, dropoffLat, dropoffLng, timing, isStudent, isVendor, pickupZone, dropoffZone, zone }
 ) {
   const pricing = await getActivePricing();
   if (!pricing) throw new Error('No pricing configured');
-  // Validate zone
-  if (zone) {
-    const z = await db.prepare(`SELECT * FROM service_zones WHERE name=? AND active=1`).get(zone);
-    if (!z) throw new Error('Unsupported service area');
-  }
+  const originName=pickupZone||zone,destinationName=dropoffZone||zone;
+  const [origin,destination]=await Promise.all([
+    db.prepare('SELECT id,name FROM service_zones WHERE name=? AND active=1').get(originName),
+    db.prepare('SELECT id,name FROM service_zones WHERE name=? AND active=1').get(destinationName),
+  ]);
+  if(!origin||!destination)throw new Error('Unsupported service area');
   let distanceKm = haversineKm(pickupLat, pickupLng, dropoffLat, dropoffLng);
   let distanceMethod = 'haversine';
   if (distanceKm == null) {
-    distanceKm = 3.0; // fallback estimate for Calabar intra-city when coords unavailable
-    distanceMethod = 'estimate_default_3km';
+    const route=await db.prepare('SELECT distance_km FROM zone_route_rates WHERE origin_zone_id=? AND destination_zone_id=? AND active=1').get(origin.id,destination.id);
+    if(!route)throw new Error('No approved route matrix is configured for these service areas.');
+    distanceKm=Number(route.distance_km);
+    distanceMethod='zone_matrix';
   }
   distanceKm = Math.round(distanceKm*100)/100;
   let fee = pricing.base_fee + Math.round(distanceKm * pricing.per_km);
@@ -54,6 +57,8 @@ export async function calculateDeliveryFee(
     min_fee: pricing.min_fee,
     pricing_version: pricing.version,
     pricing_version_id: pricing.id,
+    origin_zone:origin.name,
+    destination_zone:destination.name,
   };
   return { fee, distanceKm, breakdown, pricing };
 }

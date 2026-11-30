@@ -4,6 +4,7 @@ import db from '../db.js';
 import { requireAuth, requireRole, requirePermission, notify, audit } from '../auth.js';
 import { parseDateRange, parsePagination, parseSearchQuery } from '../query-filters.js';
 import { notifyPermissionUsers } from '../support-notifications.js';
+import {formatKobo,nairaToKobo} from '../../shared/money.js';
 
 const router=asyncRouter();
 const id=()=>crypto.randomUUID();
@@ -44,10 +45,10 @@ router.get('/investor/dashboard',requireAuth,requireRole('investor'),async (req,
 router.post('/investor/applications',requireAuth,requireRole('investor'),async (req, res) => {
   const user=await db.prepare('SELECT verification_status FROM investors WHERE user_id=?').get(req.user.id);
   if(user?.verification_status!=='approved')return res.status(403).json({error:'Complete investor verification before applying.'});
-  const opportunityId=String(req.body?.opportunityId||''),amount=Math.round(Number(req.body?.amount||0));
+  const opportunityId=String(req.body?.opportunityId||'');let amount;try{amount=nairaToKobo(req.body?.amount||0);}catch{return res.status(400).json({error:'Enter a valid investment amount.'});}
   const opp=await db.prepare("SELECT * FROM opportunities WHERE id=? AND status='published'").get(opportunityId);
   if(!opp)return res.status(404).json({error:'This opportunity is not currently available.'});
-  if(!Number.isSafeInteger(amount)||amount<opp.min_investment||(opp.max_investment&&amount>opp.max_investment))return res.status(400).json({error:`Investment amount must be between ₦${Number(opp.min_investment).toLocaleString()} and ₦${Number(opp.max_investment||opp.capacity||opp.min_investment).toLocaleString()}.`});
+  if(amount<opp.min_investment||(opp.max_investment&&amount>opp.max_investment))return res.status(400).json({error:`Investment amount must be between ${formatKobo(opp.min_investment)} and ${formatKobo(opp.max_investment||opp.capacity||opp.min_investment)}.`});
   if(opp.closing_date&&new Date(opp.closing_date)<new Date())return res.status(409).json({error:'The application period has closed.'});
   if(opp.capacity&&opp.subscribed+amount>opp.capacity)return res.status(409).json({error:'There is not enough capacity remaining.'});
   if(req.body?.acceptedTerms!==true||req.body?.acceptedRisk!==true)return res.status(400).json({error:'Review and accept the agreement and risk disclosure before applying.'});
@@ -58,18 +59,17 @@ router.post('/investor/applications',requireAuth,requireRole('investor'),async (
   });
   await create();
   await notify(req.user.id,'Investment application received',`Application ${reference} has been submitted.`,'investment',idd);
-  await notifyPermissionUsers('investments.manage', 'New investment application', `Application for ${opp.title} (${reference} · ₦${amount.toLocaleString()}).`, 'investment_application', idd);
+  await notifyPermissionUsers('investments.manage', 'New investment application', `Application for ${opp.title} (${reference} · ${formatKobo(amount)}).`, 'investment_application', idd);
   await audit(req.user,'investment.application_created','investment_application',idd,null,{reference,opportunityId:opp.id,amount,agreementVersion},null,req.ip);
   res.status(201).json({id:idd,reference,status:'submitted',message:'Application received. Funding becomes available after approval.'});
 });
 
 router.post('/investor/withdrawals',requireAuth,requireRole('investor'),async (req, res) => {
-  const investmentId=String(req.body?.investmentId||''),amount=Math.round(Number(req.body?.amount||0));
+  const investmentId=String(req.body?.investmentId||'');let amount;try{amount=nairaToKobo(req.body?.amount||0);}catch{return res.status(400).json({error:'Enter a valid withdrawal amount.'});}
   const investment=await db.prepare('SELECT * FROM investments WHERE id=? AND investor_id=?').get(investmentId,req.user.id);
   if(!investment)return res.status(404).json({error:'Investment not found.'});
   if(!['matured','active','approaching_maturity'].includes(investment.status))return res.status(409).json({error:'This investment is not eligible for a withdrawal request.'});
   if(investment.maturity_date&&new Date(investment.maturity_date)>new Date())return res.status(409).json({error:'This investment has not reached its maturity date.'});
-  if(!Number.isSafeInteger(amount)||amount<=0)return res.status(400).json({error:'Enter a valid withdrawal amount.'});
   const already=(await db.prepare("SELECT COALESCE(SUM(amount),0) total FROM investment_withdrawals WHERE investment_id=? AND status IN ('requested','under_review','approved','processing','paid')").get(investmentId)).total;
   const actual=(await db.prepare("SELECT COALESCE(SUM(actual_amount),0) total FROM investment_earnings WHERE investment_id=? AND type='actual'").get(investmentId)).total;
   const available=investment.principal+actual-already;
@@ -80,19 +80,19 @@ router.post('/investor/withdrawals',requireAuth,requireRole('investor'),async (r
   await db.prepare('INSERT INTO investment_withdrawals (id,investment_id,investor_id,amount,reference) VALUES (?,?,?,?,?)').run(withdrawalId,investment.id,req.user.id,amount,reference);
   await db.prepare("UPDATE investments SET status='under_withdrawal_review' WHERE id=?").run(investment.id);
   await audit(req.user,'investment.withdrawal_requested','investment_withdrawal',withdrawalId,null,{amount,reference},null,req.ip);
-  await notifyPermissionUsers('investments.manage', 'Investment withdrawal request', `Investor requested withdrawal of ₦${amount.toLocaleString()} (${reference}).`, 'investment_withdrawal', withdrawalId);
+  await notifyPermissionUsers('investments.manage', 'Investment withdrawal request', `Investor requested withdrawal of ${formatKobo(amount)} (${reference}).`, 'investment_withdrawal', withdrawalId);
   res.status(201).json({id:withdrawalId,reference,status:'requested',amount});
 });
 
 router.post('/ops/opportunities',requireAuth,requirePermission('investments.manage'),async (req, res) => {
-  const d=req.body||{},title=String(d.title||'').trim(),description=String(d.description||'').trim(),min=Math.round(Number(d.minInvestment||0)),max=d.maxInvestment?Math.round(Number(d.maxInvestment)):null;
-  if(title.length<3||description.length<20||!Number.isSafeInteger(min)||min<1000||max!==null&&(!Number.isSafeInteger(max)||max<min))return res.status(400).json({error:'Add a title, clear description and valid investment range.'});
+  const d=req.body||{},title=String(d.title||'').trim(),description=String(d.description||'').trim();let min,max,capacity;try{min=nairaToKobo(d.minInvestment||0);max=d.maxInvestment?nairaToKobo(d.maxInvestment):null;capacity=d.capacity?nairaToKobo(d.capacity):null;}catch{return res.status(400).json({error:'Add a title, clear description and valid investment range.'});}
+  if(title.length<3||description.length<20||min<100000||max!==null&&max<min)return res.status(400).json({error:'Add a title, clear description and valid investment range.'});
   const duration=Math.round(Number(d.durationMonths));if(![6,12].includes(duration))return res.status(400).json({error:'The current configuration supports six- or twelve-month terms.'});
   const pct=Number(d.projectedReturnPct||0);if(!Number.isFinite(pct)||pct<0||pct>100)return res.status(400).json({error:'Projected returns must be between 0 and 100%. Include appropriate risk disclosure.'});
   const risk=String(d.riskDisclosure||'').trim();if(risk.length<20)return res.status(400).json({error:'Provide a clear risk disclosure of at least 20 characters.'});
   const oppId=id();
   await db.prepare(`INSERT INTO opportunities (id,title,description,category,min_investment,max_investment,duration_months,start_date,closing_date,maturity_date,return_structure,projected_return_pct,payment_terms,risk_disclosure,agreement_doc,eligibility,capacity,status,created_by)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'draft',?)`).run(oppId,title,description,String(d.category||'Logistics'),min,max,duration,d.startDate||null,d.closingDate||null,d.maturityDate||null,String(d.returnStructure||'Subject to approved agreement'),pct,String(d.paymentTerms||''),risk,String(d.agreementDoc||''),String(d.eligibility||'Verified investors only'),d.capacity?Math.round(Number(d.capacity)):null,req.user.id);
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'draft',?)`).run(oppId,title,description,String(d.category||'Logistics'),min,max,duration,d.startDate||null,d.closingDate||null,d.maturityDate||null,String(d.returnStructure||'Subject to approved agreement'),pct,String(d.paymentTerms||''),risk,String(d.agreementDoc||''),String(d.eligibility||'Verified investors only'),capacity,req.user.id);
   await audit(req.user,'investment.opportunity_created','opportunity',oppId,null,{title,min,max,duration,pct},null,req.ip);res.status(201).json({id:oppId,status:'draft'});
 });
 router.post('/ops/opportunities/:id/status',requireAuth,requirePermission('investments.manage'),async (req, res) => {
@@ -167,15 +167,15 @@ router.post('/ops/investor-withdrawals/:id/status',requireAuth,requirePermission
 });
 router.post('/ops/investments/:id/earnings',requireAuth,requirePermission('investments.manage'),async (req, res) => {
   const inv=await db.prepare('SELECT * FROM investments WHERE id=?').get(req.params.id);if(!inv)return res.status(404).json({error:'Investment not found.'});
-  const amount=Math.round(Number(req.body?.amount||0)),reference=String(req.body?.reference||'').trim();
-  if(!Number.isSafeInteger(amount)||amount<=0||reference.length<4)return res.status(400).json({error:'Enter a positive actual amount and supporting transaction reference.'});
+  let amount;try{amount=nairaToKobo(req.body?.amount||0);}catch{return res.status(400).json({error:'Enter a positive actual amount and supporting transaction reference.'});}const reference=String(req.body?.reference||'').trim();
+  if(reference.length<4)return res.status(400).json({error:'Enter a positive actual amount and supporting transaction reference.'});
   const earningId=id();
   const insert=db.transaction(async () => {
     await db.prepare("INSERT INTO investment_earnings (id,investment_id,projected_amount,actual_amount,type,reference) VALUES (?,?,0,?,'actual',?)").run(earningId,inv.id,amount,reference);
     await db.prepare('INSERT INTO financial_ledger (id,reference,type,amount,related_id,related_type,description) VALUES (?,?,?,?,?,?,?)').run(id(),`LED-INV-${reference}`,'investment_earning',amount,inv.id,'investment',`Verified actual investment earnings: ${reference}`);
   });
   try{await insert();}catch{return res.status(409).json({error:'That actual earnings reference has already been recorded.'});}
-  await notify(inv.investor_id,'Investment earnings recorded',`Verified actual earnings of ₦${amount.toLocaleString()} were recorded.`,'investment',inv.id);
+  await notify(inv.investor_id,'Investment earnings recorded',`Verified actual earnings of ${formatKobo(amount)} were recorded.`,'investment',inv.id);
   await audit(req.user,'investment.actual_earnings_recorded','investment',inv.id,null,{amount,reference},String(req.body?.reason||''),req.ip);res.status(201).json({id:earningId,amount,type:'actual'});
 });
 

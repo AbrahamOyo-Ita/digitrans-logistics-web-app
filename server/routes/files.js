@@ -8,6 +8,7 @@ import {logger} from '../logger.js';
 
 const router=asyncRouter();
 const id=()=>crypto.randomUUID();
+export const DELIVERY_PROOF_STATUSES=new Set(['arrived_at_destination','in_transit','out_for_delivery']);
 function uploadError(err,res){
   if(err?.code==='LIMIT_FILE_SIZE')return res.status(413).json({error:'The file is too large. Choose a smaller file.'});
   return res.status(400).json({error:err?.message||'Unable to upload this file.'});
@@ -46,6 +47,7 @@ router.get('/student/documents',requireAuth,requireRole('student'),async(req,res
 router.post('/rider/jobs/:deliveryId/proof-upload',requireAuth,requireRole('rider'),uploadMiddleware(imageUpload),async(req,res)=>{
   const assigned=await db.prepare(`SELECT d.status FROM public.deliveries d JOIN public.delivery_assignments da ON da.delivery_id=d.id WHERE d.id=? AND da.rider_id=? AND da.status IN ('accepted','assigned')`).get(req.params.deliveryId,req.user.id);
   if(!assigned)return res.status(404).json({error:'Delivery not found.'});
+  if(!DELIVERY_PROOF_STATUSES.has(assigned.status))return res.status(409).json({error:'Proof can only be recorded near the destination.'});
   if(!req.file)return res.status(400).json({error:'Choose a delivery photo.'});
   const recipient=String(req.body?.recipientName||'').trim();if(recipient.length<2)return res.status(400).json({error:'Enter the recipient name.'});
   const existing=await db.prepare('SELECT id,photo_path FROM public.delivery_proof WHERE delivery_id=?').get(req.params.deliveryId);

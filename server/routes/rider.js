@@ -6,6 +6,7 @@ import { calculateRiderEarnings } from '../pricing.js';
 import { flushTransactionalEmailOutboxBestEffort } from '../email-outbox.js';
 import { notifyPermissionUsers } from '../support-notifications.js';
 import {logger} from '../logger.js';
+import {formatKobo,nairaToKobo} from '../../shared/money.js';
 
 const router=asyncRouter();
 const riderOnly=requireRole('rider');
@@ -126,8 +127,8 @@ router.get('/rider/history',requireAuth,riderOnly,async (req, res) => {
 });
 
 router.post('/rider/withdrawals',requireAuth,riderOnly,async (req, res) => {
-  const amount=Math.round(Number(req.body?.amount||0));
-  if(!Number.isSafeInteger(amount)||amount<1000)return res.status(400).json({error:'Withdrawal requests must be at least ₦1,000.'});
+  let amount;try{amount=nairaToKobo(req.body?.amount||0);}catch{return res.status(400).json({error:'Withdrawal requests must be at least ₦1,000.'});}
+  if(amount<100000)return res.status(400).json({error:'Withdrawal requests must be at least ₦1,000.'});
   const balance=(await availableEarnings(req.user.id)).reduce((sum,e)=>sum+e.available,0);
   if(amount>balance)return res.status(400).json({error:'This amount exceeds your available balance.'});
   const r=await db.prepare('SELECT bank_name,bank_account_number FROM riders WHERE user_id=?').get(req.user.id);
@@ -146,7 +147,7 @@ router.post('/rider/withdrawals',requireAuth,riderOnly,async (req, res) => {
   });
   try{await request();}catch(e){return res.status(409).json({error:e.message||'Unable to reserve the requested balance.'});}
   await audit(req.user,'rider.withdrawal_requested','withdrawal',idd,null,{amount,reference},null,req.ip);
-  await notifyPermissionUsers('finance.manage', 'New withdrawal request', `Rider requested withdrawal of ₦${amount.toLocaleString()} (${reference}).`, 'withdrawal', idd);
+  await notifyPermissionUsers('finance.manage', 'New withdrawal request', `Rider requested withdrawal of ${formatKobo(amount)} (${reference}).`, 'withdrawal', idd);
   res.status(201).json({id:idd,reference,status:'requested',amount});
 });
 
@@ -191,11 +192,11 @@ router.post('/rider/jobs/:deliveryId/proof',requireAuth,riderOnly,async (req, re
   if(!authorized)return res.status(404).json({error:'Delivery not found.'});
   const delivery=await db.prepare('SELECT status FROM deliveries WHERE id=?').get(req.params.deliveryId);
   if(!delivery||!['arrived_at_destination','in_transit','out_for_delivery'].includes(delivery.status))return res.status(409).json({error:'Proof can only be recorded near the destination.'});
-  const recipient=String(req.body?.recipientName||'').trim(), notes=String(req.body?.notes||'').trim();
-  if(recipient.length<2)return res.status(400).json({error:'Enter the recipient name for proof of delivery.'});
-  try{await db.prepare('INSERT INTO delivery_proof (id,delivery_id,recipient_name,photo_path,notes,lat,lng) VALUES (?,?,?,?,?,?,?)').run(id(),req.params.deliveryId,recipient,req.body?.photoPath||null,notes.slice(0,500),req.body?.lat??null,req.body?.lng??null);}
-  catch{return res.status(409).json({error:'Proof of delivery has already been submitted.'});}
-  res.status(201).json({message:'Proof of delivery recorded.'});
+  // A free-form storage path from JSON is not valid proof and could point at an
+  // object the rider did not upload. Proof must pass the authenticated image
+  // upload route, which validates the file signature and writes an owner-scoped
+  // private Storage path.
+  return res.status(400).json({error:'Upload a recipient photo to complete proof of delivery.'});
 });
 
 const nextStatuses={
@@ -208,6 +209,9 @@ const nextStatuses={
   out_for_delivery:['delivered'],
 };
 router.post('/rider/jobs/:deliveryId/status',requireAuth,riderOnly,async (req, res) => {
+  const idempotencyKey=String(req.body?.idempotencyKey||'').trim();
+  if(idempotencyKey&&!/^[a-zA-Z0-9_-]{8,120}$/.test(idempotencyKey))return res.status(400).json({error:'Invalid offline update identifier.'});
+  if(idempotencyKey){const receipt=await db.prepare('SELECT result_status FROM public.rider_mutation_receipts WHERE rider_id=? AND idempotency_key=?').get(req.user.id,idempotencyKey);if(receipt)return res.json({status:receipt.result_status,replayed:true});}
   const d=await db.prepare(`SELECT d.*,da.id assignment_id,da.status assignment_status FROM deliveries d JOIN delivery_assignments da ON da.delivery_id=d.id WHERE d.id=? AND da.rider_id=? AND da.status IN ('accepted','assigned')`).get(req.params.deliveryId,req.user.id);
   if(!d)return res.status(404).json({error:'Delivery not found.'});
   const next=String(req.body?.status||''), notes=String(req.body?.notes||'').trim().slice(0,500);
@@ -233,6 +237,7 @@ router.post('/rider/jobs/:deliveryId/status',requireAuth,riderOnly,async (req, r
       await db.prepare('INSERT INTO financial_ledger (id,reference,type,amount,related_id,related_type,description) VALUES (?,?,?,?,?,?,?)').run(id(),`LED-${earningRef}`,'rider_earning',earnings.riderEarnings,d.id,'delivery',`Rider share for ${d.reference}`);
       await db.prepare('INSERT INTO financial_ledger (id,reference,type,amount,related_id,related_type,description) VALUES (?,?,?,?,?,?,?)').run(id(),`LED-${earningRef}-D`,'digitrans_share',earnings.digitransShare,d.id,'delivery',`DigiTrans share for ${d.reference}`);
     }
+    if(idempotencyKey)await db.prepare('INSERT INTO public.rider_mutation_receipts (rider_id,idempotency_key,delivery_id,mutation_type,result_status) VALUES (?,?,?,?,?)').run(req.user.id,idempotencyKey,d.id,'delivery_status',next);
   });
   try{await statusUpdate();}catch(error){logger.error('delivery.status_update_failed',{requestId:req.requestId,deliveryId:d.id,error});return res.status(409).json({error:'Unable to record the update. Refresh and try again.'});}
   const notifyRecipientId=d.customer_id||d.vendor_id;

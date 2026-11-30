@@ -112,4 +112,9 @@ test('vercel.json uses modern cleanUrls routing with real 404 support, 301 redir
       h.headers?.some((hdr) => hdr.key === 'X-Robots-Tag' && hdr.value.includes('noindex')),
   );
   assert.ok(previewNoindexHeader, 'Missing X-Robots-Tag noindex header for *.vercel.app preview hosts');
+
+  const cronSchedules = new Map((cfg.crons || []).map((cron) => [cron.path, cron.schedule]));
+  assert.equal(cronSchedules.get('/api/cron/scheduled-deliveries'), '*/5 * * * *', 'Scheduled jobs must enter dispatch within a five-minute operational window');
+  assert.equal(cronSchedules.get('/api/cron/transactional-emails'), '*/5 * * * *', 'Transactional email retries must not wait until the next day');
+  assert.equal(cronSchedules.get('/api/cron/multichannel-notifications'), '*/5 * * * *', 'Multichannel notification retries must run within the operational window');
 });

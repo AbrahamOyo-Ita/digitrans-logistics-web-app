@@ -7,6 +7,7 @@ import {applyFailedPaystackPayment} from '../payment-rpc.js';
 import {parseDateRange,parsePagination,parseSearchQuery} from '../query-filters.js';
 import {flushTransactionalEmailOutboxBestEffort} from '../email-outbox.js';
 import {logger} from '../logger.js';
+import {nairaToKobo} from '../../shared/money.js';
 
 const router=asyncRouter();
 const id=()=>crypto.randomUUID();
@@ -98,8 +99,8 @@ router.post('/payments/:id/refund',requireAuth,requirePermission('finance.manage
   const payment=await db.prepare("SELECT * FROM public.payments WHERE id=? AND provider='paystack'").get(req.params.id);
   if(!payment)return res.status(404).json({error:'Payment not found.'});
   if(payment.status!=='successful')return res.status(409).json({error:'Only successfully verified Paystack payments can be refunded.'});
-  const requested=Number(req.body?.amount??payment.amount);
-  if(!Number.isSafeInteger(requested)||requested<=0)return res.status(400).json({error:'Refund amount must be a positive whole naira amount.'});
+  let requested;try{requested=req.body?.amount===undefined?Number(payment.amount):nairaToKobo(req.body.amount);}catch{return res.status(400).json({error:'Refund amount must be a positive Naira amount.'});}
+  if(!Number.isSafeInteger(requested)||requested<=0)return res.status(400).json({error:'Refund amount must be a positive Naira amount.'});
   const already=Number((await db.prepare("SELECT COALESCE(SUM(amount),0) AS total FROM public.refunds WHERE payment_id=? AND status IN ('pending','processing','processed','successful')").get(payment.id)).total||0);
   if(requested+already>payment.amount)return res.status(409).json({error:'The requested refund exceeds the remaining refundable amount.'});
   const providerReference=payment.provider_ref||payment.reference;

@@ -3,6 +3,7 @@ import crypto from 'crypto';
 import db from '../db.js';
 import { requireAuth, requirePermission, notify, audit } from '../auth.js';
 import { parseDateRange, parsePagination, parseSearchQuery } from '../query-filters.js';
+import {formatKobo} from '../../shared/money.js';
 
 const router=asyncRouter();
 const id=()=>crypto.randomUUID();
@@ -123,7 +124,7 @@ router.post('/finance/settlements/:id/payout',requireAuth,requirePermission('fin
         COALESCE((SELECT SUM(wi.amount) FROM rider_withdrawal_items wi JOIN withdrawal_requests wr ON wr.id=wi.withdrawal_id WHERE wi.earnings_id=rider_earnings.id AND wr.status='paid'),0)
         THEN 'paid' ELSE 'pending' END WHERE id=?`).run(item.earnings_id);
       await db.prepare('INSERT INTO financial_ledger (id,reference,type,amount,related_id,related_type,description) VALUES (?,?,?,?,?,?,?)').run(id(),`SET-${s.id}-${item.earnings_id}`,'rider_payout',-item.amount,item.earnings_id,'rider_earning',`Verified payout ${payoutRef}`);
-      await notify(item.rider_id,'Rider settlement paid',`Your settlement of ₦${item.amount.toLocaleString()} has been recorded.`,'finance',s.id);
+      await notify(item.rider_id,'Rider settlement paid',`Your settlement of ${formatKobo(item.amount)} has been recorded.`,'finance',s.id);
     }
   });
   await paid();await audit(req.user,'settlement.paid','settlement',s.id,{status:s.status},{status:'paid',payoutReference:payoutRef},'Provider payout verified',req.ip);

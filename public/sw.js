@@ -1,5 +1,5 @@
-const CACHE_NAME = 'digitrans-shell-v5';
-const SHELL = ['/', '/offline.html', '/manifest.webmanifest', '/icon-192.png', '/images/Digitrans_Logo.webp'];
+const CACHE_NAME = 'digitrans-shell-v6';
+const SHELL = ['/', '/app-shell', '/offline.html', '/manifest.webmanifest', '/icon-192.png', '/images/Digitrans_Logo.webp'];
 const PRIVATE_PREFIXES = ['/api/', '/uploads/', '/customer', '/rider', '/vendor', '/investor', '/ops', '/admin', '/workspace', '/auth', '/login', '/register', '/forgot-password', '/reset-password', '/payment'];
 
 self.addEventListener('install', (event) => {
@@ -18,7 +18,13 @@ self.addEventListener('fetch', (event) => {
   const request = event.request;
   const url = new URL(request.url);
   if (request.method !== 'GET' || url.origin !== self.location.origin) return;
-  if (PRIVATE_PREFIXES.some((prefix) => url.pathname.startsWith(prefix))) return;
+  const privateRoute = PRIVATE_PREFIXES.some((prefix) => url.pathname.startsWith(prefix));
+
+  if (privateRoute && request.mode === 'navigate') {
+    event.respondWith(fetch(request).catch(async () => (await caches.match('/app-shell')) || (await caches.match('/offline.html'))));
+    return;
+  }
+  if (privateRoute) return;
 
   if (request.mode === 'navigate') {
     event.respondWith(

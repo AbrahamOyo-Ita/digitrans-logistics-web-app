@@ -1,0 +1,2 @@
+import {processMultichannelNotifications} from '../../server/multichannel-notifications.js';
+export default async function handler(req,res){const secret=String(process.env.CRON_SECRET||'').trim();if(!secret||String(req.headers.authorization||'')!==`Bearer ${secret}`)return res.status(401).json({error:'Unauthorized.'});try{return res.status(200).json({ok:true,...await processMultichannelNotifications()});}catch{return res.status(500).json({error:'Notification delivery job failed.'});}}

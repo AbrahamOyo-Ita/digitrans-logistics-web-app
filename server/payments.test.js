@@ -19,7 +19,7 @@ test('Paystack requests use the server secret and return only provider data',asy
     request={url,options};
     return new Response(JSON.stringify({status:true,data:{status:'processed',id:77}}),{status:200,headers:{'content-type':'application/json'}});
   };
-  const data=await refundPaystackPayment({providerReference:'PAY-1',amount:250,customerNote:'Customer refund'});
+  const data=await refundPaystackPayment({providerReference:'PAY-1',amount:25000,customerNote:'Customer refund'});
   assert.deepEqual(data,{status:'processed',id:77});
   assert.equal(request.url,'https://api.paystack.co/refund');
   assert.equal(request.options.headers.Authorization,'Bearer sk_test_payment_hardening');

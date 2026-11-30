@@ -6,11 +6,12 @@ import { parseSearchQuery } from '../query-filters.js';
 import { ADMIN_ROLE_IDS } from '../../shared/roles.js';
 import { workspacePath } from '../../shared/workspace-links.js';
 import { dispatchSupportTicketNotification } from '../support-notifications.js';
+import {formatKobo} from '../../shared/money.js';
 
 const router=asyncRouter();
 const ref=p=>`${p}-${new Date().toISOString().slice(0,10).replaceAll('-','')}-${crypto.randomBytes(8).toString('hex').toUpperCase()}`;
 const canManageSupport=user=>userHasPermission(user,'support.manage');
-const moneyText=value=>`₦${Number(value||0).toLocaleString('en-NG')}`;
+const moneyText=value=>formatKobo(value);
 
 async function resolveRelatedRecord(rawValue,user,{allowAny=false}={}){
   const key=String(rawValue||'').trim();

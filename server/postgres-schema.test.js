@@ -9,6 +9,12 @@ const migrationPaths=[
   fileURLToPath(new URL('../supabase/migrations/202611160002_payment_atomicity.sql',import.meta.url)),
   fileURLToPath(new URL('../supabase/migrations/202611160003_transactional_email_outbox.sql',import.meta.url)),
   fileURLToPath(new URL('../supabase/migrations/202611220001_admin_invites_rbac_audit.sql',import.meta.url)),
+  fileURLToPath(new URL('../supabase/migrations/202611300001_kobo_financial_standard.sql',import.meta.url)),
+  fileURLToPath(new URL('../supabase/migrations/202611300002_distributed_rate_limits.sql',import.meta.url)),
+  fileURLToPath(new URL('../supabase/migrations/202611300003_rider_offline_idempotency.sql',import.meta.url)),
+  fileURLToPath(new URL('../supabase/migrations/202611300004_zone_route_matrix.sql',import.meta.url)),
+  fileURLToPath(new URL('../supabase/migrations/202611300005_vendor_bulk_billing.sql',import.meta.url)),
+  fileURLToPath(new URL('../supabase/migrations/202611300006_multichannel_notification_outbox.sql',import.meta.url)),
 ];
 const uid1='10000000-0000-4000-8000-000000000001';
 const uid2='10000000-0000-4000-8000-000000000002';
@@ -40,8 +46,8 @@ async function newTestDatabase(){
 test('Supabase migrations create the versioned app schema with explicit RLS and preserve non-user text IDs',async t=>{
   const db=await newTestDatabase();t.after(()=>db.close());
   const tables=await db.query("SELECT tablename FROM pg_tables WHERE schemaname='public' ORDER BY tablename");
-  assert.equal(tables.rows.length,59);
-  assert.equal(tables.rows.filter(row=>row.tablename!=='unrelated_migration_sentinel').length,58);
+  assert.equal(tables.rows.length,64);
+  assert.equal(tables.rows.filter(row=>row.tablename!=='unrelated_migration_sentinel').length,63);
   const withoutRls=await db.query(`SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
     WHERE n.nspname='public' AND c.relkind='r' AND c.relname<>'unrelated_migration_sentinel' AND NOT c.relrowsecurity`);
   assert.deepEqual(withoutRls.rows,[]);

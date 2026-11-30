@@ -22,6 +22,12 @@ const migrationFiles=[
   'supabase/migrations/202611160002_payment_atomicity.sql',
   'supabase/migrations/202611160003_transactional_email_outbox.sql',
   'supabase/migrations/202611220001_admin_invites_rbac_audit.sql',
+  'supabase/migrations/202611300001_kobo_financial_standard.sql',
+  'supabase/migrations/202611300002_distributed_rate_limits.sql',
+  'supabase/migrations/202611300003_rider_offline_idempotency.sql',
+  'supabase/migrations/202611300004_zone_route_matrix.sql',
+  'supabase/migrations/202611300005_vendor_bulk_billing.sql',
+  'supabase/migrations/202611300006_multichannel_notification_outbox.sql',
   'supabase/seed.sql',
 ];
 
@@ -415,12 +421,12 @@ test('workflow routes filter safely, scope /ops/attention by permissions, and en
 
   const pricingRes=await apiCall(baseUrl,'/api/pricing');
   assert.equal(pricingRes.status,200);
-  assert.equal(pricingRes.data.pricing.base_fee,500);
-  assert.equal(pricingRes.data.pricing.per_km,250);
-  assert.equal(pricingRes.data.pricing.min_fee,1000);
-  assert.equal(pricingRes.data.pricing.student_flat,500);
+  assert.equal(pricingRes.data.pricing.base_fee,50000);
+  assert.equal(pricingRes.data.pricing.per_km,25000);
+  assert.equal(pricingRes.data.pricing.min_fee,100000);
+  assert.equal(pricingRes.data.pricing.student_flat,50000);
   assert.equal(pricingRes.data.pricing.vendor_discount_pct,10);
-  assert.equal(pricingRes.data.pricing.market_runs_fee,1500);
+  assert.equal(pricingRes.data.pricing.market_runs_fee,150000);
   assert.equal(pricingRes.data.waybillRoutes.length,12);
 
   await pg.query("INSERT INTO public.student_profiles(user_id,institution,verification_status) VALUES($1,'UNICAL','pending')",[ids.student]);
@@ -438,7 +444,7 @@ test('workflow routes filter safely, scope /ops/attention by permissions, and en
     },
   });
   assert.equal(unapprovedStudentDel.status,201);
-  assert.equal(unapprovedStudentDel.data.fee,1250,'pending student must receive standard fare (500 + 3*250 = 1250)');
+  assert.equal(unapprovedStudentDel.data.fee,125000,'pending student must receive standard fare in Kobo');
 
   await pg.query("UPDATE public.student_profiles SET verification_status='approved' WHERE user_id=$1",[ids.student]);
   const approvedStudentDel=await apiCall(baseUrl,'/api/deliveries',{
@@ -455,7 +461,7 @@ test('workflow routes filter safely, scope /ops/attention by permissions, and en
     },
   });
   assert.equal(approvedStudentDel.status,201);
-  assert.equal(approvedStudentDel.data.fee,500,'approved student receives student_flat');
+  assert.equal(approvedStudentDel.data.fee,50000,'approved student receives student_flat in Kobo');
 
   const wbHeavy=await apiCall(baseUrl,'/api/waybills',{
     method:'POST',
@@ -473,7 +479,7 @@ test('workflow routes filter safely, scope /ops/attention by permissions, and en
     },
   });
   assert.equal(wbHeavy.status,201);
-  assert.equal(wbHeavy.data.fee,4500);
+  assert.equal(wbHeavy.data.fee,450000);
   assert.equal(wbHeavy.data.weightBand,'above_10kg');
 
   const wbObudu=await apiCall(baseUrl,'/api/waybills',{
@@ -492,6 +498,6 @@ test('workflow routes filter safely, scope /ops/attention by permissions, and en
     },
   });
   assert.equal(wbObudu.status,201);
-  assert.equal(wbObudu.data.fee,1500);
+  assert.equal(wbObudu.data.fee,150000);
   assert.equal(wbObudu.data.weightBand,'below_5kg');
 });

@@ -6,12 +6,13 @@ import { calculateDeliveryFee, calculateWaybillFee } from '../pricing.js';
 import { parseDateRange, parsePagination, parseSearchQuery } from '../query-filters.js';
 import { flushTransactionalEmailOutboxBestEffort } from '../email-outbox.js';
 import { notifyPermissionUsers } from '../support-notifications.js';
+import {formatKobo,nairaToKobo} from '../../shared/money.js';
 
 const router=asyncRouter();
 const ref = prefix => `${prefix}-${new Date().toISOString().slice(0,10).replaceAll('-','')}-${crypto.randomBytes(8).toString('hex').toUpperCase()}`;
 const ACTIVE_STATUSES = ['pending_confirmation','awaiting_assignment','assigned','rider_accepted','rider_en_route_to_pickup','arrived_at_pickup','package_collected','in_transit','arrived_at_destination','out_for_delivery'];
 
-export async function createDelivery({ userId, role, body, actor, channel='app' }) {
+export async function createDelivery({ userId, role, body, actor, channel='app',deferEmailFlush=false }) {
   const pickup = String(body.pickupAddress || body.pickup || '').trim();
   const dropoff = String(body.dropoffAddress || body.dropoff || '').trim();
   const recipientName = String(body.recipientName || '').trim();
@@ -30,8 +31,9 @@ export async function createDelivery({ userId, role, body, actor, channel='app' 
   const category = String(body.packageCategory || 'general').slice(0,80);
   const description = String(body.packageDescription || '').trim().slice(0,500);
   if (!description) throw Object.assign(new Error('Describe the parcel.'),{status:400});
-  const recipientValue = Number(body.declaredValue || 0);
-  if (!Number.isFinite(recipientValue) || recipientValue < 0 || recipientValue > 100000000) throw Object.assign(new Error('Enter a valid declared value.'),{status:400});
+  let recipientValue;
+  try{recipientValue=nairaToKobo(body.declaredValue||0,{allowZero:true});}catch{throw Object.assign(new Error('Enter a valid declared value.'),{status:400});}
+  if(recipientValue>10000000000)throw Object.assign(new Error('Enter a valid declared value.'),{status:400});
   const riderService = role === 'vendor' ? await db.prepare('SELECT approval_status FROM vendors WHERE user_id=?').get(userId) : null;
   if (role === 'vendor' && riderService?.approval_status !== 'approved') throw Object.assign(new Error('Your business account must be approved before requesting deliveries.'),{status:403});
   const isStudent = role === 'student' && await (async () => {
@@ -41,7 +43,7 @@ export async function createDelivery({ userId, role, body, actor, channel='app' 
   const isVendor = role === 'vendor';
   let price;
   try {
-    price = await calculateDeliveryFee({ pickupLat:body.pickupLat, pickupLng:body.pickupLng, dropoffLat:body.dropoffLat, dropoffLng:body.dropoffLng, timing, isStudent, isVendor, zone:body.zone || 'Calabar Municipal' });
+    price = await calculateDeliveryFee({ pickupLat:body.pickupLat, pickupLng:body.pickupLng, dropoffLat:body.dropoffLat, dropoffLng:body.dropoffLng, timing, isStudent, isVendor, pickupZone:body.pickupZone||body.zone||'Calabar Municipal',dropoffZone:body.dropoffZone||body.zone||'Calabar Municipal' });
   } catch(e) { throw Object.assign(new Error(e.message),{status:400}); }
   const id = crypto.randomUUID(), reference = ref('DT');
   const vendorId = role === 'vendor' ? userId : null;
@@ -61,7 +63,7 @@ export async function createDelivery({ userId, role, body, actor, channel='app' 
   if (notifyUserId) await notify(notifyUserId,'Delivery request received',`Reference ${reference} is in the delivery queue.`,'delivery',id);
   await notifyPermissionUsers('deliveries.assign', 'New delivery booked', `Delivery ${reference} is awaiting assignment.`, 'delivery', id);
   await audit(actor || {id:userId,role},'delivery.created','delivery',id,null,{reference,fee:price.fee,channel},null);
-  await flushTransactionalEmailOutboxBestEffort();
+  if(!deferEmailFlush)await flushTransactionalEmailOutboxBestEffort();
   return { id, reference, fee:price.fee, breakdown:price.breakdown, status:timing === 'scheduled' ? 'pending_confirmation' : 'awaiting_assignment', scheduledAt, distanceKm:price.distanceKm };
 }
 
@@ -78,7 +80,7 @@ router.post('/pricing/quote', async (req, res) => {
     const student=sessionUser?.role==='student'?await db.prepare('SELECT verification_status,expires_at FROM student_profiles WHERE user_id=?').get(sessionUser.id):null;
     const isStudent=student?.verification_status==='approved'&&(!student.expires_at||new Date(student.expires_at)>=new Date());
     const isVendor=sessionUser?.role==='vendor'&&(await db.prepare("SELECT approval_status FROM vendors WHERE user_id=?").get(sessionUser.id))?.approval_status==='approved';
-    const price = await calculateDeliveryFee({ pickupLat:req.body.pickupLat,pickupLng:req.body.pickupLng,dropoffLat:req.body.dropoffLat,dropoffLng:req.body.dropoffLng,timing:req.body.timing==='scheduled'?'scheduled':'now',isStudent,isVendor,zone:req.body.zone || 'Calabar Municipal' });
+    const price = await calculateDeliveryFee({ pickupLat:req.body.pickupLat,pickupLng:req.body.pickupLng,dropoffLat:req.body.dropoffLat,dropoffLng:req.body.dropoffLng,timing:req.body.timing==='scheduled'?'scheduled':'now',isStudent,isVendor,pickupZone:req.body.pickupZone||req.body.zone||'Calabar Municipal',dropoffZone:req.body.dropoffZone||req.body.zone||'Calabar Municipal' });
     res.json({ fee:price.fee, breakdown:price.breakdown, currency:'NGN', validForSeconds:300 });
   } catch(e) { res.status(400).json({error:e.message}); }
 });
@@ -214,8 +216,8 @@ router.post('/deliveries/:id/rating', requireAuth, requireRole('customer','stude
 router.post('/market-runs', requireAuth, requireRole('customer','student'), async (req, res) => {
   const d=req.body||{}, items=Array.isArray(d.items)?d.items:[];
   if(String(d.contactName||'').trim().length<2 || String(d.contactPhone||'').trim().length<7 || String(d.deliveryLocation||'').trim().length<4 || items.length<1 || items.length>40) return res.status(400).json({error:'Add a contact, delivery location and at least one item.'});
-  const budget=Number(d.budgetEstimate||0);
-  if(!Number.isFinite(budget)||budget<0||budget>100000000) return res.status(400).json({error:'Enter a valid budget estimate.'});
+  let budget;try{budget=nairaToKobo(d.budgetEstimate||0,{allowZero:true});}catch{return res.status(400).json({error:'Enter a valid budget estimate.'});}
+  if(budget>10000000000)return res.status(400).json({error:'Enter a valid budget estimate.'});
   for(const item of items) if(!String(item.name||'').trim() || !Number.isInteger(Number(item.quantity)) || Number(item.quantity)<1 || Number(item.quantity)>1000) return res.status(400).json({error:'Each shopping item needs a name and valid quantity.'});
   const id=crypto.randomUUID(),reference=ref('MR'),pricing=await db.prepare('SELECT market_runs_fee FROM pricing_versions ORDER BY created_at DESC LIMIT 1').get();
   const create=db.transaction(async () => {
@@ -253,7 +255,7 @@ router.post('/waybills', requireAuth, requireRole('customer','student'), async (
   const id=crypto.randomUUID(),reference=ref('WB');
   const create=db.transaction(async () => {
     await db.prepare(`INSERT INTO waybills (id,reference,customer_id,sender_name,sender_phone,sender_email,recipient_name,recipient_phone,destination_city,destination_address,origin,destination,item_category,item_desc,weight,dimensions,declared_value,packaging,handling,dispatch_date,delivery_method,office_dropoff,status,fee)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(id,reference,req.user.id,String(d.senderName).trim(),String(d.senderPhone).trim(),d.senderEmail||null,String(d.recipientName).trim(),String(d.recipientPhone).trim(),destination,String(d.destinationAddress).trim(),origin,destination,String(d.itemCategory||'general').slice(0,80),String(d.itemDescription).slice(0,500),weight,String(d.dimensions||'').slice(0,100),Number(d.declaredValue||0),String(d.packaging||'').slice(0,120),String(d.handling||'').slice(0,300),d.dispatchDate||null,String(d.deliveryMethod||'standard'),d.officeDropoff||null,'submitted',calculated.fee);
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(id,reference,req.user.id,String(d.senderName).trim(),String(d.senderPhone).trim(),d.senderEmail||null,String(d.recipientName).trim(),String(d.recipientPhone).trim(),destination,String(d.destinationAddress).trim(),origin,destination,String(d.itemCategory||'general').slice(0,80),String(d.itemDescription).slice(0,500),weight,String(d.dimensions||'').slice(0,100),nairaToKobo(d.declaredValue||0,{allowZero:true}),String(d.packaging||'').slice(0,120),String(d.handling||'').slice(0,300),d.dispatchDate||null,String(d.deliveryMethod||'standard'),d.officeDropoff||null,'submitted',calculated.fee);
     await db.prepare('INSERT INTO waybill_tracking_events (id,waybill_id,status,location,notes) VALUES (?,?,?,?,?)').run(crypto.randomUUID(),id,'submitted',origin,'Waybill request received');
   });
   await create();
@@ -348,8 +350,8 @@ router.post('/market-runs/:id/approve',requireAuth,requireRole('customer','stude
   if(m.status!=='awaiting_customer_approval')return res.status(409).json({error:'There is no estimate awaiting your approval.'});
   const approved=req.body?.approved===true,status=approved?'approved':'cancelled';
   await db.prepare("UPDATE market_runs SET status=?,updated_at=now() WHERE id=?").run(status,m.id);
-  await notify(req.user.id,approved?'Estimate approved':'Market Run cancelled',approved?`Your estimate of ₦${Number(m.final_total||0).toLocaleString()} has been approved.`:'The Market Run was cancelled.','market_run',m.id);
-  await notifyPermissionUsers('market_runs.manage', approved ? 'Market Run estimate approved' : 'Market Run cancelled', approved ? `Customer approved estimate for ${m.reference} (₦${Number(m.final_total||0).toLocaleString()}).` : `Customer cancelled Market Run ${m.reference}.`, 'market_run', m.id);
+  await notify(req.user.id,approved?'Estimate approved':'Market Run cancelled',approved?`Your estimate of ${formatKobo(m.final_total)} has been approved.`:'The Market Run was cancelled.','market_run',m.id);
+  await notifyPermissionUsers('market_runs.manage', approved ? 'Market Run estimate approved' : 'Market Run cancelled', approved ? `Customer approved estimate for ${m.reference} (${formatKobo(m.final_total)}).` : `Customer cancelled Market Run ${m.reference}.`, 'market_run', m.id);
   await audit(req.user,'market_run.customer_decision','market_run',m.id,{status:m.status},{status},null,req.ip);
   await flushTransactionalEmailOutboxBestEffort();
   res.json({status});

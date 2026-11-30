@@ -13,6 +13,12 @@ const migrationFiles=[
   'supabase/migrations/202611160002_payment_atomicity.sql',
   'supabase/migrations/202611160003_transactional_email_outbox.sql',
   'supabase/migrations/202611220001_admin_invites_rbac_audit.sql',
+  'supabase/migrations/202611300001_kobo_financial_standard.sql',
+  'supabase/migrations/202611300002_distributed_rate_limits.sql',
+  'supabase/migrations/202611300003_rider_offline_idempotency.sql',
+  'supabase/migrations/202611300004_zone_route_matrix.sql',
+  'supabase/migrations/202611300005_vendor_bulk_billing.sql',
+  'supabase/migrations/202611300006_multichannel_notification_outbox.sql',
 ];
 
 async function newSchema(){

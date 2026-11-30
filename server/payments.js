@@ -39,7 +39,7 @@ export async function initializePaystackPayment({payment,email,callbackUrl}){
   const address=String(email||'').trim().toLowerCase();
   if(!payment?.id||!payment?.reference||!Number.isSafeInteger(amount)||amount<=0)throw Object.assign(new Error('The payment amount is invalid.'),{status:400});
   if(!/^\S+@\S+\.\S+$/.test(address))throw Object.assign(new Error('A valid customer email is required for online payment.'),{status:400});
-  const data=await paystackRequest('/transaction/initialize',{method:'POST',body:{email:address,amount:amount*100,reference:payment.reference,callback_url:callbackUrl,metadata:{payment_id:payment.id,service_type:payment.service_type||'logistics'}}});
+  const data=await paystackRequest('/transaction/initialize',{method:'POST',body:{email:address,amount,reference:payment.reference,callback_url:callbackUrl,metadata:{payment_id:payment.id,service_type:payment.service_type||'logistics'}}});
   if(!data?.authorization_url||data.reference!==payment.reference)throw Object.assign(new Error('Payment provider returned an invalid checkout response.'),{status:502});
   await db.prepare("UPDATE public.payments SET status=CASE WHEN status='pending' THEN 'initiated' ELSE status END,provider_ref=COALESCE(provider_ref,?),authorization_url=?,access_code=?,updated_at=now() WHERE id=? AND status IN ('pending','initiated','successful','under_review')")
     .run(data.reference,data.authorization_url,data.access_code||null,payment.id);
@@ -70,7 +70,7 @@ export async function refundPaystackPayment({providerReference,amount,customerNo
   if(!referenceValue||referenceValue.length>200||!Number.isSafeInteger(refundAmount)||refundAmount<=0){
     throw Object.assign(new Error('The refund details are invalid.'),{status:400});
   }
-  return paystackRequest('/refund',{method:'POST',body:{transaction:referenceValue,amount:refundAmount*100,currency:'NGN',...(customerNote?{customer_note:String(customerNote).slice(0,200)}:{}),...(merchantNote?{merchant_note:String(merchantNote).slice(0,200)}:{})}});
+  return paystackRequest('/refund',{method:'POST',body:{transaction:referenceValue,amount:refundAmount,currency:'NGN',...(customerNote?{customer_note:String(customerNote).slice(0,200)}:{}),...(merchantNote?{merchant_note:String(merchantNote).slice(0,200)}:{})}});
 }
 
 export function verifyPaystackSignature(rawBody,signature){

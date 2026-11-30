@@ -3,7 +3,8 @@ import {createRequestLoggingMiddleware} from './request-logging.js';
 import {getAllowedOrigins,validateRuntimeConfig} from './config.js';
 import {refreshExpiredSession} from './auth.js';
 import {assertApplicationReady} from './readiness.js';
-import {createApp,bodyParser,corsMiddleware,securityHeaders,rateLimit} from './native-http.js';
+import {createApp,bodyParser,corsMiddleware,securityHeaders} from './native-http.js';
+import {distributedRateLimit} from './distributed-rate-limit.js';
 import authRouter from './routes/auth.js';
 import customerRouter from './routes/customer.js';
 import riderRouter from './routes/rider.js';
@@ -47,9 +48,9 @@ app.use(async(_req,_res,next)=>{
 
 app.use('/api',refreshExpiredSession);
 app.use('/api',(req,res,next)=>{res.setHeader('Cache-Control','no-store');next();});
-const authLimit=rateLimit({windowMs:15*60*1000,limit:5,keyGenerator:req=>`${req.ip}:${String(req.body?.identifier||req.body?.email||'').trim().toLowerCase()}`,message:{error:'Too many authentication attempts. Please wait 15 minutes and try again.'}});
-const publicContactLimit=rateLimit({windowMs:15*60*1000,limit:5,message:{error:'Too many enquiries. Please try again later.'}});
-const publicTrackingLimit=rateLimit({windowMs:60*1000,limit:60,message:{error:'Too many tracking lookups. Please try again shortly.'}});
+const authLimit=distributedRateLimit({windowMs:15*60*1000,limit:5,keyGenerator:req=>`${req.ip}:${String(req.body?.identifier||req.body?.email||'').trim().toLowerCase()}`,message:{error:'Too many authentication attempts. Please wait 15 minutes and try again.'}});
+const publicContactLimit=distributedRateLimit({windowMs:15*60*1000,limit:5,message:{error:'Too many enquiries. Please try again later.'}});
+const publicTrackingLimit=distributedRateLimit({windowMs:60*1000,limit:60,message:{error:'Too many tracking lookups. Please try again shortly.'}});
 app.use('/api/auth/login',authLimit);
 app.use('/api/auth/register',authLimit);
 app.use('/api/auth/forgot-password',authLimit);
