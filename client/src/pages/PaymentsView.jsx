@@ -17,7 +17,7 @@ const columns=[
 
 export default function PaymentsView({user,navigate,locationSearch=''}){
  const queryFocus=new URLSearchParams(locationSearch).get('focus')||'';
- const [focusId,setFocusId]=useState(queryFocus),[draft,setDraft]=useState({search:'',status:'',from:'',to:''}),[filters,setFilters]=useState({}),[page,setPage]=useState(1),[exporting,setExporting]=useState(false),[exportError,setExportError]=useState('');
+ const [focusId,setFocusId]=useState(queryFocus),[draft,setDraft]=useState({search:'',status:'',from:'',to:''}),[filters,setFilters]=useState({}),[page,setPage]=useState(1),[exporting,setExporting]=useState(false),[exportError,setExportError]=useState(''),[reconciling,setReconciling]=useState(false),[reconcileMessage,setReconcileMessage]=useState('');
  useEffect(()=>{
   setFocusId(queryFocus);
   if(queryFocus)setPage(1);
@@ -26,7 +26,8 @@ export default function PaymentsView({user,navigate,locationSearch=''}){
  for(const [key,value] of Object.entries(filters))if(value)params.set(key,value);
  if(focusId)params.set('focus',focusId);
  const path=useMemo(()=>`/payments?${params.toString()}`,[params.toString()]);
- const {data,loading,error}=useApiData(path);
+ const {data,loading,error,reload}=useApiData(path);
+ const {data:paymentAvailability}=useApiData('/payments/availability');
  const rows=data?.payments||[],pages=Number(data?.pages||0),total=Number(data?.total||0);
  useEffect(()=>{
   if(!focusId||loading||!data)return;
@@ -67,7 +68,10 @@ export default function PaymentsView({user,navigate,locationSearch=''}){
   finally{setExporting(false);}
  };
  const invalidRange=draft.from&&draft.to&&draft.from>draft.to;
- return <><PageTitle eyebrow="Account activity" title="Payments" description={user.role==='finance_officer'||user.role==='super_admin'?'Filter and export payment records available to your finance permissions.':'Review your own payment references and download a copy of your filtered history.'} action={<Button variant="outline" icon="download" loading={exporting} disabled={loading||!rows.length||exporting} onClick={exportAll}>Download CSV</Button>}/>
+ const reconcile=async()=>{setReconciling(true);setReconcileMessage('');try{const result=await api('/payments/reconcile',{method:'POST',body:{olderThanMinutes:15}});setReconcileMessage(`Checked ${result.checked} records. ${result.errors} need manual review.`);reload();}catch(err){setReconcileMessage(err.message||'Reconciliation could not be completed.');}finally{setReconciling(false);}};
+ return <><PageTitle eyebrow="Account activity" title="Payments" description={user.role==='finance_officer'||user.role==='super_admin'?'Filter and export payment records available to your finance permissions.':'Review your own payment references and download a copy of your filtered history.'} action={<div className="flex flex-wrap gap-2">{['finance_officer','super_admin'].includes(user.role)&&<Button variant="outline" loading={reconciling} disabled={reconciling} onClick={reconcile}>Check pending</Button>}<Button variant="outline" icon="download" loading={exporting} disabled={loading||!rows.length||exporting} onClick={exportAll}>Download CSV</Button></div>}/>
+  {paymentAvailability?.available===false&&<Card className="mb-4 border-amber-200 bg-amber-50"><p role="status" className="text-sm text-amber-900">Online payments are temporarily unavailable. Your existing payment history is still available here.</p></Card>}
+  {reconcileMessage&&<p role="status" className="mb-3 text-sm text-slate-700">{reconcileMessage}</p>}
   {focusId&&<Card className="mb-4 flex flex-wrap items-center justify-between gap-3 border-brand-200 bg-brand-50/70"><p className="text-xs font-semibold text-brand-900">Showing focused payment record <span className="font-mono">{focusId}</span>.</p><Button size="sm" variant="outline" onClick={clearFocus}>Show all payments</Button></Card>}
   <Card className="mb-4"><form onSubmit={apply} className="space-y-4"><div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4"><Field label="Reference search"><Input value={draft.search} onChange={event=>setDraft({...draft,search:event.target.value})} placeholder="Payment reference"/></Field><Field label="Status"><Select value={draft.status} onChange={event=>setDraft({...draft,status:event.target.value})}><option value="">All statuses</option>{['pending','initiated','successful','under_review','failed','cancelled','reversed','refunded'].map(value=><option key={value} value={value}>{statusLabel(value)}</option>)}</Select></Field><Field label="From date"><Input type="date" value={draft.from} onChange={event=>setDraft({...draft,from:event.target.value})}/></Field><Field label="To date"><Input type="date" value={draft.to} onChange={event=>setDraft({...draft,to:event.target.value})}/></Field></div>{invalidRange&&<p className="text-xs text-rose-600">The start date must be on or before the end date.</p>}<div className="flex justify-end gap-2"><Button type="button" variant="ghost" onClick={clear}>Clear</Button><Button type="submit" disabled={!!invalidRange}>Apply filters</Button></div></form></Card>
   {exportError&&<Card className="mb-4 border-rose-200 bg-rose-50"><p className="text-xs text-rose-700">{exportError}</p></Card>}

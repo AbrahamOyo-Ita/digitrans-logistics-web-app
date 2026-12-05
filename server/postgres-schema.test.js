@@ -15,6 +15,7 @@ const migrationPaths=[
   fileURLToPath(new URL('../supabase/migrations/202611300004_zone_route_matrix.sql',import.meta.url)),
   fileURLToPath(new URL('../supabase/migrations/202611300005_vendor_bulk_billing.sql',import.meta.url)),
   fileURLToPath(new URL('../supabase/migrations/202611300006_multichannel_notification_outbox.sql',import.meta.url)),
+  fileURLToPath(new URL('../supabase/migrations/202612050001_payment_reliability.sql',import.meta.url)),
 ];
 const uid1='10000000-0000-4000-8000-000000000001';
 const uid2='10000000-0000-4000-8000-000000000002';

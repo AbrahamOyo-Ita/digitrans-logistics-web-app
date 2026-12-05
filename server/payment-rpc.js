@@ -6,17 +6,17 @@ function eventHash(providerData,rawPayload){
   const bytes=Buffer.isBuffer(rawPayload)?rawPayload:Buffer.from(typeof rawPayload==='string'?rawPayload:JSON.stringify(providerData));
   return crypto.createHash('sha256').update(bytes).digest('hex');
 }
-function providerEventId(providerData,suffix){
+function providerEventId(providerData,suffix,payloadHash){
   const id=providerData?.id;
   if(typeof id==='string'&&id.trim()){
     const value=id.trim();
     if(value.length>200)throw Object.assign(new Error('Payment provider event ID is invalid.'),{status:400});
-    return value;
+    return `${value}:${suffix}:${payloadHash.slice(0,16)}`;
   }
-  if(Number.isSafeInteger(id)&&id>=0)return String(id);
+  if(Number.isSafeInteger(id)&&id>=0)return `${id}:${suffix}:${payloadHash.slice(0,16)}`;
   const reference=String(providerData?.reference||'').trim();
   if(!reference)throw Object.assign(new Error('Payment provider reference is missing.'),{status:400});
-  const value=`${reference}:${suffix}`;
+  const value=`${reference}:${suffix}:${payloadHash.slice(0,16)}`;
   if(value.length>200)throw Object.assign(new Error('Payment provider event ID is invalid.'),{status:400});
   return value;
 }
@@ -26,7 +26,8 @@ function providerReference(providerData){
   return reference;
 }
 function amountKobo(providerData){
-  const amount=Number(providerData?.amount);
+  const raw=providerData?.amount;
+  const amount=typeof raw==='number'?raw:typeof raw==='string'&&/^\d+$/.test(raw)?Number(raw):NaN;
   if(!Number.isSafeInteger(amount)||amount<0)throw Object.assign(new Error('Payment provider amount is invalid.'),{status:400});
   return amount;
 }
@@ -48,13 +49,14 @@ export async function applyVerifiedPaystackPayment({paymentId,providerData,rawPa
   if(!paymentId||providerData?.status!=='success'||String(providerData?.currency||'').toUpperCase()!=='NGN'){
     throw Object.assign(new Error('Verified Paystack payment details are required.'),{status:400});
   }
+  const hash=eventHash(providerData,rawPayload);
   const params={
     p_payment_id:String(paymentId),
     p_provider_reference:providerReference(providerData),
     p_amount_kobo:amountKobo(providerData),
     p_currency:'NGN',
-    p_provider_event_id:providerEventId(providerData,'charge.success'),
-    p_payload_sha256:eventHash(providerData,rawPayload),
+    p_provider_event_id:providerEventId(providerData,'charge.success',hash),
+    p_payload_sha256:hash,
     p_actor_id:actor?.id||null,
     p_actor_role:actor?.role||null,
   };
@@ -66,13 +68,14 @@ export async function applyFailedPaystackPayment({paymentId,providerData,rawPayl
   if(!paymentId||!['failed','abandoned'].includes(status))throw Object.assign(new Error('Failed Paystack payment details are required.'),{status:400});
   const currency=providerData?.currency===undefined?null:String(providerData.currency).toUpperCase();
   const amount=providerData?.amount===undefined||providerData?.amount===null?null:amountKobo(providerData);
+  const hash=eventHash(providerData,rawPayload);
   const params={
     p_payment_id:String(paymentId),
     p_provider_reference:providerReference(providerData),
     p_amount_kobo:amount,
     p_currency:currency,
-    p_provider_event_id:providerEventId(providerData,'charge.failed'),
-    p_payload_sha256:eventHash(providerData,rawPayload),
+    p_provider_event_id:providerEventId(providerData,`charge.${status}`,hash),
+    p_payload_sha256:hash,
   };
   return callRpc(client,'apply_failed_paystack_payment',params);
 }

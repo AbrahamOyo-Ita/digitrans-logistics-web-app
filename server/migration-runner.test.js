@@ -50,7 +50,8 @@ test('destructive migrations require a separate explicit confirmation',()=>{
 
 test('migration plan is deterministic, checksum-addressed, and does not require a database URL',async()=>{
   const migrations=await listMigrationFiles();
-  assert.equal(migrations.length,12);
-  assert.deepEqual(migrations.map(item=>item.version),['202611160001','202611160002','202611160003','202611210001','202611210002','202611220001','202611300001','202611300002','202611300003','202611300004','202611300005','202611300006']);
+  assert.ok(migrations.length>=13);
+  assert.ok(migrations.some(migration=>migration.filename==='202612050001_payment_reliability.sql'));
+  assert.deepEqual(migrations.slice(0,12).map(item=>item.version),['202611160001','202611160002','202611160003','202611210001','202611210002','202611220001','202611300001','202611300002','202611300003','202611300004','202611300005','202611300006']);
   for(const migration of migrations){assert.match(migration.checksum,/^[0-9a-f]{64}$/);assert.ok(migration.sql.length>100);assert.doesNotThrow(()=>assertSafeMigration(migration));}
 });

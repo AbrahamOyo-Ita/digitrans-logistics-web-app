@@ -1,11 +1,14 @@
 export const KOBO_PER_NAIRA=100;
 
 export function nairaToKobo(value,{allowZero=false}={}){
-  const amount=Number(value);
-  if(!Number.isFinite(amount))throw new TypeError('Amount must be a finite number.');
-  const kobo=Math.round(amount*KOBO_PER_NAIRA);
-  if(!Number.isSafeInteger(kobo)||(allowZero?kobo<0:kobo<=0))throw new RangeError('Amount is outside the supported range.');
-  return kobo;
+  if(typeof value==='number'&&!Number.isFinite(value))throw new TypeError('Amount must be a finite number.');
+  const input=String(value).trim();
+  if(input.startsWith('-'))throw new RangeError('Amount is outside the supported range.');
+  if(!/^\d+(?:\.\d{1,2})?$/.test(input))throw new TypeError('Amount must have no more than two decimal places.');
+  const [whole,fraction='']=input.split('.');
+  const kobo=BigInt(whole)*100n+BigInt(fraction.padEnd(2,'0'));
+  if(kobo>BigInt(Number.MAX_SAFE_INTEGER)||(allowZero?kobo<0n:kobo<=0n))throw new RangeError('Amount is outside the supported range.');
+  return Number(kobo);
 }
 
 export function koboToNaira(value){

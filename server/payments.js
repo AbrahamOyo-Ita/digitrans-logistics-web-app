@@ -9,8 +9,15 @@ const PAYSTACK_TIMEOUT_MS=10_000;
 
 function paystackSecret(){
   const secret=String(process.env.PAYSTACK_SECRET_KEY||'').trim();
-  if(!secret)throw Object.assign(new Error('Online payments are not configured yet. Contact DigiTrans to complete payment.'),{status:503});
+  if(!paymentsAvailable())throw Object.assign(new Error('Online payments are temporarily unavailable. Please try again later.'),{status:503});
   return secret;
+}
+
+export function paymentsAvailable(env=process.env){
+  const mode=String(env.PAYSTACK_MODE||'test').trim().toLowerCase();
+  const enabled=String(env.PAYMENTS_ENABLED||'true').trim().toLowerCase();
+  return enabled==='true'&&['test','live'].includes(mode)&&
+    String(env.PAYSTACK_SECRET_KEY||'').startsWith(`sk_${mode}_`);
 }
 
 export async function paystackRequest(path,{method='GET',body}={}){
@@ -39,7 +46,7 @@ export async function initializePaystackPayment({payment,email,callbackUrl}){
   const address=String(email||'').trim().toLowerCase();
   if(!payment?.id||!payment?.reference||!Number.isSafeInteger(amount)||amount<=0)throw Object.assign(new Error('The payment amount is invalid.'),{status:400});
   if(!/^\S+@\S+\.\S+$/.test(address))throw Object.assign(new Error('A valid customer email is required for online payment.'),{status:400});
-  const data=await paystackRequest('/transaction/initialize',{method:'POST',body:{email:address,amount,reference:payment.reference,callback_url:callbackUrl,metadata:{payment_id:payment.id,service_type:payment.service_type||'logistics'}}});
+  const data=await paystackRequest('/transaction/initialize',{method:'POST',body:{email:address,amount,currency:'NGN',reference:payment.reference,callback_url:callbackUrl,metadata:{payment_id:payment.id,service_type:payment.service_type||'logistics'}}});
   if(!data?.authorization_url||data.reference!==payment.reference)throw Object.assign(new Error('Payment provider returned an invalid checkout response.'),{status:502});
   await db.prepare("UPDATE public.payments SET status=CASE WHEN status='pending' THEN 'initiated' ELSE status END,provider_ref=COALESCE(provider_ref,?),authorization_url=?,access_code=?,updated_at=now() WHERE id=? AND status IN ('pending','initiated','successful','under_review')")
     .run(data.reference,data.authorization_url,data.access_code||null,payment.id);
@@ -55,13 +62,13 @@ export async function verifyPaystackPayment(providerReference){
   const status=String(result?.status||'').toLowerCase();
   if(status==='success'){
     const outcome=await settleVerifiedPayment(payment,result,null,JSON.stringify(result));
-    return {paymentId:payment.id,status:outcome.status|| (outcome.underReview?'under_review':'successful'),duplicate:!!outcome.duplicate};
+    return {paymentId:payment.id,reference:payment.reference,amount:payment.amount,currency:'NGN',status:outcome.status|| (outcome.underReview?'under_review':'successful'),duplicate:!!outcome.duplicate};
   }
   if(['failed','abandoned'].includes(status)){
     const outcome=await applyFailedPaystackPayment({paymentId:payment.id,providerData:result,rawPayload:JSON.stringify(result)});
-    return {paymentId:payment.id,status:outcome.status||'failed',duplicate:!!outcome.duplicate};
+    return {paymentId:payment.id,reference:payment.reference,amount:payment.amount,currency:'NGN',status:outcome.status||'failed',duplicate:!!outcome.duplicate};
   }
-  return {paymentId:payment.id,status:payment.status};
+  return {paymentId:payment.id,reference:payment.reference,amount:payment.amount,currency:'NGN',status:payment.status==='under_review'?'under_review':status==='pending'?'pending':payment.status};
 }
 
 export async function refundPaystackPayment({providerReference,amount,customerNote,merchantNote}={}){
@@ -80,4 +87,22 @@ export function verifyPaystackSignature(rawBody,signature){
   const supplied=Buffer.from(value,'hex');
   const expected=crypto.createHmac('sha512',secret).update(rawBody).digest();
   return crypto.timingSafeEqual(expected,supplied);
+}
+
+export function verifyPaystackWebhook(rawBody,{modern,legacy}={},now=Date.now()){
+  if(!Buffer.isBuffer(rawBody))return false;
+  const header=String(modern||'').trim();
+  if(!header)return verifyPaystackSignature(rawBody,legacy);
+  const secret=String(process.env.PAYSTACK_WEBHOOK_SECRET||'').trim();
+  if(!secret.startsWith('whsec_'))return false;
+  const parts=header.split(',').map(part=>part.trim());
+  const times=parts.filter(part=>part.startsWith('t='));
+  if(times.length!==1||!/^t=\d{10,}$/.test(times[0]))return false;
+  const timestamp=Number(times[0].slice(2));
+  if(!Number.isSafeInteger(timestamp)||Math.abs(Math.floor(now/1000)-timestamp)>300)return false;
+  const expected=crypto.createHmac('sha512',secret).update(String(timestamp)).update('.').update(rawBody).digest();
+  return parts.some(part=>{
+    const match=/^v1=whk_[A-Za-z0-9_-]+:([a-f0-9]{128})$/.exec(part);
+    return match&&crypto.timingSafeEqual(expected,Buffer.from(match[1],'hex'));
+  });
 }

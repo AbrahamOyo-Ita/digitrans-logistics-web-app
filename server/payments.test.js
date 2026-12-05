@@ -1,15 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
-import {paystackRequest,refundPaystackPayment,verifyPaystackSignature} from './payments.js';
+import {paystackRequest,refundPaystackPayment,verifyPaystackPayment,verifyPaystackSignature,verifyPaystackWebhook,paymentsAvailable} from './payments.js';
+import {nairaToKobo} from '../shared/money.js';
+import db from './db.js';
 
 const originalFetch=globalThis.fetch;
 const originalSecret=process.env.PAYSTACK_SECRET_KEY;
+const originalWebhookSecret=process.env.PAYSTACK_WEBHOOK_SECRET;
 
 test.after(()=>{
   globalThis.fetch=originalFetch;
   if(originalSecret===undefined)delete process.env.PAYSTACK_SECRET_KEY;
   else process.env.PAYSTACK_SECRET_KEY=originalSecret;
+  if(originalWebhookSecret===undefined)delete process.env.PAYSTACK_WEBHOOK_SECRET;
+  else process.env.PAYSTACK_WEBHOOK_SECRET=originalWebhookSecret;
 });
 
 test('Paystack requests use the server secret and return only provider data',async()=>{
@@ -39,4 +44,44 @@ test('Paystack webhook signatures require a complete SHA-512 hex digest',async()
   assert.equal(verifyPaystackSignature(body,signature),true);
   assert.equal(verifyPaystackSignature(body,signature.slice(0,-1)),false);
   assert.equal(verifyPaystackSignature(body,'z'.repeat(128)),false);
+});
+
+test('current Paystack webhook signature checks timestamp and raw bytes',()=>{
+  process.env.PAYSTACK_WEBHOOK_SECRET='whsec_synthetic_test_only';
+  const body=Buffer.from('{"event":"charge.success"}');
+  const timestamp=1_800_000_000;
+  const digest=crypto.createHmac('sha512',process.env.PAYSTACK_WEBHOOK_SECRET).update(`${timestamp}.`).update(body).digest('hex');
+  const modern=`t=${timestamp},v1=whk_test:${digest}`;
+  assert.equal(verifyPaystackWebhook(body,{modern},timestamp*1000),true);
+  assert.equal(verifyPaystackWebhook(Buffer.from('{}'),{modern},timestamp*1000),false);
+  assert.equal(verifyPaystackWebhook(body,{modern},timestamp*1000+301000),false);
+  assert.equal(verifyPaystackWebhook(body,{modern:modern.replace(/.$/,'0')},timestamp*1000),false);
+  delete process.env.PAYSTACK_WEBHOOK_SECRET;
+});
+
+test('payment configuration stays closed without a matching mode and key',()=>{
+  assert.equal(paymentsAvailable({PAYSTACK_MODE:'test',PAYSTACK_SECRET_KEY:'sk_live_synthetic'}),false);
+  assert.equal(paymentsAvailable({PAYSTACK_MODE:'test',PAYSTACK_SECRET_KEY:'sk_test_synthetic',PAYMENTS_ENABLED:'false'}),false);
+  assert.equal(paymentsAvailable({PAYSTACK_MODE:'test',PAYSTACK_SECRET_KEY:'sk_test_synthetic'}),true);
+});
+
+test('Naira is converted to an integer Kobo amount',()=>{
+  assert.equal(nairaToKobo('12.34'),1234);
+  assert.throws(()=>nairaToKobo('not a price'));
+});
+
+test('a pending provider response never fulfils a payment',async()=>{
+  process.env.PAYSTACK_SECRET_KEY='sk_test_payment_hardening';
+  const originalPrepare=db.prepare;
+  let reads=0;
+  try{
+    db.prepare=()=>({get:async()=>{reads++;return {id:'payment-1',reference:'PAY-1',amount:1000,status:'initiated'};}});
+    globalThis.fetch=async()=>new Response(JSON.stringify({status:true,data:{reference:'PAY-1',status:'pending',amount:1000,currency:'NGN'}}),{status:200});
+    const result=await verifyPaystackPayment('PAY-1');
+    assert.equal(result.status,'pending');
+    assert.equal(reads,1);
+    globalThis.fetch=async()=>new Response(JSON.stringify({status:true,data:{reference:'OTHER',status:'success',amount:1000,currency:'NGN'}}),{status:200});
+    await assert.rejects(verifyPaystackPayment('PAY-1'),error=>error.status===409);
+    assert.equal(reads,1);
+  }finally{db.prepare=originalPrepare;}
 });

@@ -2242,6 +2242,9 @@ router.post(
       .get(req.params.id);
     if (!w) return res.status(404).json({ error: "Waybill not found." });
     const providerRef = String(req.body?.providerReference || "").trim();
+    const paymentMethod = String(req.body?.paymentMethod || "").trim();
+    if (!['cash','bank_transfer'].includes(paymentMethod))
+      return res.status(400).json({error:'Choose cash or bank transfer for manual reconciliation. Paystack payments must be verified automatically.'});
     if (w.payment_status === "successful")
       return res.status(409).json({ error: "Payment was already reconciled." });
     if (!providerRef || req.body?.verified !== true)
@@ -2295,7 +2298,7 @@ router.post(
             w.id,
             "paid",
             w.destination_city,
-            "Payment manually reconciled by finance",
+            `Offline ${paymentMethod} payment reconciled by finance`,
           );
     });
     await record();

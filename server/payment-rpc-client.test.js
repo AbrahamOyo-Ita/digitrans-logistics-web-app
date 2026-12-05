@@ -20,7 +20,7 @@ test('verified payment adapter sends only a hash and verified provider fields to
   assert.equal(client.calls[0].name,'apply_verified_paystack_payment');
   assert.deepEqual(client.calls[0].params,{
     p_payment_id:'payment-1',p_provider_reference:'PAY-1',p_amount_kobo:12500,p_currency:'NGN',
-    p_provider_event_id:'103',p_payload_sha256:crypto.createHash('sha256').update(raw).digest('hex'),
+    p_provider_event_id:`103:charge.success:${crypto.createHash('sha256').update(raw).digest('hex').slice(0,16)}`,p_payload_sha256:crypto.createHash('sha256').update(raw).digest('hex'),
     p_actor_id:'10000000-0000-4000-8000-000000000001',p_actor_role:'finance_officer',
   });
   assert.ok(!JSON.stringify(client.calls[0].params).includes(raw.toString()));
@@ -54,6 +54,6 @@ test('failed Paystack events use the dedicated retry-safe RPC',async()=>{
   });
   assert.equal(result.status,'failed');
   assert.equal(client.calls[0].name,'apply_failed_paystack_payment');
-  assert.equal(client.calls[0].params.p_provider_event_id,'PAY-2:charge.failed');
+  assert.equal(client.calls[0].params.p_provider_event_id,`PAY-2:charge.abandoned:${crypto.createHash('sha256').update('signed-provider-event').digest('hex').slice(0,16)}`);
   assert.equal(client.calls[0].params.p_amount_kobo,8900);
 });

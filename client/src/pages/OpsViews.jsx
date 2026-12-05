@@ -2160,8 +2160,10 @@ export function OpsWaybills({
     }
   };
   const reconcile = async (w) => {
+    const paymentMethod = window.prompt("Offline payment method: cash or bank_transfer", "bank_transfer");
+    if (!['cash','bank_transfer'].includes(paymentMethod)) return;
     const ref = window.prompt(
-      "Enter the verified provider or cash reconciliation reference:",
+      "Enter the cash receipt or bank transfer reconciliation reference:",
     );
     if (!ref) return;
     try {
@@ -2169,6 +2171,7 @@ export function OpsWaybills({
         method: "POST",
         body: {
           providerReference: ref,
+          paymentMethod,
           verified: window.confirm(
             "Have you independently verified the payment?",
           ),

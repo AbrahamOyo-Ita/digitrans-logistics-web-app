@@ -2,8 +2,10 @@ import {asyncRouter} from '../async-router.js';
 import crypto from 'crypto';
 import db from '../db.js';
 import { requireAuth, requireRole, requirePermission, userHasPermission, audit } from '../auth.js';
-import {initializePaystackPayment,settleVerifiedPayment,verifyPaystackPayment,verifyPaystackSignature,refundPaystackPayment,reference} from '../payments.js';
+import {initializePaystackPayment,settleVerifiedPayment,verifyPaystackPayment,verifyPaystackWebhook,paymentsAvailable,reference} from '../payments.js';
 import {applyFailedPaystackPayment} from '../payment-rpc.js';
+import {reserveRefund,updateRefundFromProvider,applyRefundWebhook,reconcileRefund} from '../refunds.js';
+import {refundPaystackPayment} from '../payments.js';
 import {parseDateRange,parsePagination,parseSearchQuery} from '../query-filters.js';
 import {flushTransactionalEmailOutboxBestEffort} from '../email-outbox.js';
 import {logger} from '../logger.js';
@@ -12,7 +14,10 @@ import {nairaToKobo} from '../../shared/money.js';
 const router=asyncRouter();
 const id=()=>crypto.randomUUID();
 
+router.get('/payments/availability',(_req,res)=>res.json({available:paymentsAvailable(),currency:'NGN'}));
+
 router.post('/payments/initiate',requireAuth,requireRole('customer','student','vendor','investor'),async(req,res)=>{
+  if(!paymentsAvailable())return res.status(503).json({error:'Online payments are temporarily unavailable. Please try again later.'});
   const type=String(req.body?.serviceType||''),recordId=String(req.body?.recordId||'');
   let owner=null,amount=0,relation={};
   if(type==='delivery'){
@@ -38,7 +43,10 @@ router.post('/payments/initiate',requireAuth,requireRole('customer','student','v
   const active=await db.prepare(`SELECT * FROM payments WHERE user_id=? AND status IN ('pending','initiated','successful','under_review') AND (delivery_id=? OR waybill_id=? OR market_run_id=? OR investment_application_id=?) ORDER BY created_at DESC LIMIT 1`).get(owner,relation.delivery_id||'',relation.waybill_id||'',relation.market_run_id||'',relation.investment_application_id||'');
   if(active?.status==='successful')return res.status(409).json({error:'Payment has already been verified.',reference:active.reference});
   if(active?.status==='under_review')return res.status(409).json({error:'This payment requires finance review. Contact DigiTrans support before trying again.',reference:active.reference});
-  if(active?.status==='initiated'&&active.authorization_url)return res.json({reference:active.reference,authorizationUrl:active.authorization_url,accessCode:active.access_code,amount:active.amount,currency:'NGN',reused:true});
+  if(active?.status==='initiated'&&active.authorization_url){
+    if(Number(active.amount)!==Number(amount))return res.status(409).json({error:'The price changed during checkout. Contact DigiTrans support before trying again.',reference:active.reference});
+    return res.json({reference:active.reference,authorizationUrl:active.authorization_url,accessCode:active.access_code,amount:active.amount,currency:'NGN',reused:true});
+  }
   if(active?.status==='initiated'||active?.status==='pending')return res.status(409).json({error:'A payment attempt is already in progress. Wait a moment and try again.',reference:active.reference});
   const paymentId=id(),paymentRef=reference(),idempotency=String(req.get('Idempotency-Key')||req.body?.idempotencyKey||crypto.randomUUID()).slice(0,120);
   let payment={id:paymentId,reference:paymentRef,user_id:owner,amount,provider:'paystack',...relation};
@@ -52,9 +60,9 @@ router.post('/payments/initiate',requireAuth,requireRole('customer','student','v
     const checkout=await initializePaystackPayment({payment,email,callbackUrl});
     res.status(201).json({reference:paymentRef,authorizationUrl:checkout.authorization_url,accessCode:checkout.access_code,amount,currency:'NGN'});
   }catch(e){
-    const localStatus=e.status?'failed':'under_review';
+    const localStatus=e.status===400?'failed':'pending';
     await db.prepare("UPDATE payments SET status=?,updated_at=now() WHERE id=? AND status='pending'").run(localStatus,paymentId);
-    res.status(e.status||502).json({error:e.status?e.message:'Payment provider could not be reached. This attempt is paused for reconciliation; contact DigiTrans support before retrying.'});
+    res.status(e.status||502).json({error:e.status===400?e.message:'Payment initiation could not be confirmed. This attempt is being checked; please do not start another payment yet.'});
   }
 });
 
@@ -101,35 +109,53 @@ router.post('/payments/:id/refund',requireAuth,requirePermission('finance.manage
   if(payment.status!=='successful')return res.status(409).json({error:'Only successfully verified Paystack payments can be refunded.'});
   let requested;try{requested=req.body?.amount===undefined?Number(payment.amount):nairaToKobo(req.body.amount);}catch{return res.status(400).json({error:'Refund amount must be a positive Naira amount.'});}
   if(!Number.isSafeInteger(requested)||requested<=0)return res.status(400).json({error:'Refund amount must be a positive Naira amount.'});
-  const already=Number((await db.prepare("SELECT COALESCE(SUM(amount),0) AS total FROM public.refunds WHERE payment_id=? AND status IN ('pending','processing','processed','successful')").get(payment.id)).total||0);
-  if(requested+already>payment.amount)return res.status(409).json({error:'The requested refund exceeds the remaining refundable amount.'});
   const providerReference=payment.provider_ref||payment.reference;
+  let reservation;
+  try{reservation=await reserveRefund(payment,requested,String(req.body?.reason||'').trim().slice(0,500));}
+  catch(error){return res.status(error.status||503).json({error:error.status?error.message:'The refund could not be reserved.'});}
   let providerRefund;
   try{providerRefund=await refundPaystackPayment({providerReference,amount:requested,customerNote:req.body?.customerNote,merchantNote:req.body?.merchantNote});}
-  catch(error){return res.status(error.status||502).json({error:error.status?error.message:'Paystack refund could not be completed. No local refund was recorded.'});}
-  const refundStatus=String(providerRefund?.status||'pending').toLowerCase();
-  const refundReference=String(providerRefund?.reference||providerRefund?.id||reference('REF')).slice(0,200);
-  try{
-    await db.transaction(async()=>{
-      await db.prepare('INSERT INTO public.refunds (id,payment_id,reference,amount,reason,status) VALUES (?,?,?,?,?,?)')
-        .run(id(),payment.id,refundReference,requested,String(req.body?.reason||'').trim().slice(0,500)||null,refundStatus);
-      if(refundStatus==='processed'&&requested+already===payment.amount){
-        await db.prepare("UPDATE public.payments SET status='refunded',updated_at=now() WHERE id=? AND status='successful'").run(payment.id);
-      }
-    });
-  }catch(error){
-    logger.error('payments.paystack_refund_record_failed',{requestId:req.requestId,error});
-    return res.status(503).json({error:'Paystack accepted the refund, but DigiTrans could not record it. Contact finance with the provider refund reference.',providerReference:refundReference});
+  catch(error){
+    logger.error('payments.paystack_refund_uncertain',{requestId:req.requestId,refundId:reservation.id,error});
+    return res.status(503).json({error:'The refund outcome is being reviewed. Do not submit it again.',refundId:reservation.id});
   }
-  await audit(req.user,'payment.refunded','payment',payment.id,{status:payment.status},{status:refundStatus,amount:requested,providerReference:refundReference},String(req.body?.reason||'Paystack refund'),req.ip);
-  res.status(201).json({paymentId:payment.id,reference:refundReference,amount:requested,status:refundStatus});
+  let outcome;
+  try{
+    outcome=await updateRefundFromProvider(reservation.id,providerRefund);
+  }catch(error){
+    logger.error('payments.paystack_refund_record_failed',{requestId:req.requestId,refundId:reservation.id,error});
+    return res.status(503).json({error:'Paystack accepted the refund, but DigiTrans needs to reconcile it. Do not submit it again.',refundId:reservation.id});
+  }
+  await audit(req.user,'payment.refund_requested','payment',payment.id,{status:payment.status},{status:outcome.status,amount:requested,refundId:reservation.id},String(req.body?.reason||'Paystack refund'),req.ip);
+  res.status(201).json({paymentId:payment.id,refundId:reservation.id,amount:requested,status:outcome.status});
+});
+
+router.post('/payments/reconcile',requireAuth,requirePermission('finance.manage'),async(req,res)=>{
+  const minutes=Math.min(1440,Math.max(5,Number(req.body?.olderThanMinutes)||15));
+  const payments=await db.prepare("SELECT reference FROM public.payments WHERE provider='paystack' AND status IN ('pending','initiated','failed') AND created_at<now()-(? * interval '1 minute') ORDER BY created_at ASC LIMIT 50").all(minutes);
+  const refunds=await db.prepare("SELECT id,payment_id,provider_id FROM public.refunds WHERE status IN ('pending','processing') AND provider_id IS NOT NULL AND created_at<now()-(? * interval '1 minute') ORDER BY created_at ASC LIMIT 50").all(minutes);
+  const result={checked:0,errors:0};
+  for(const payment of payments){try{await verifyPaystackPayment(payment.reference);result.checked++;}catch(error){result.errors++;logger.warn('payments.reconciliation_failed',{reference:payment.reference,error});}}
+  for(const refund of refunds){try{await reconcileRefund(refund);result.checked++;}catch(error){result.errors++;logger.warn('payments.refund_reconciliation_failed',{refundId:refund.id,error});}}
+  res.json(result);
+});
+
+router.post('/payments/refunds/:id/reconcile',requireAuth,requirePermission('finance.manage'),async(req,res)=>{
+  const refund=await db.prepare('SELECT id,payment_id,provider_id FROM public.refunds WHERE id=?').get(req.params.id);
+  if(!refund)return res.status(404).json({error:'Refund not found.'});
+  try{res.json(await reconcileRefund(refund,req.body?.providerId||refund.provider_id));}
+  catch(error){res.status(error.status||502).json({error:error.status===400?error.message:'Refund verification could not be completed.'});}
 });
 
 router.post('/payments/paystack/webhook',async(req,res)=>{
   const raw=Buffer.isBuffer(req.rawBody)?req.rawBody:Buffer.from('');
-  if(!verifyPaystackSignature(raw,req.get('x-paystack-signature')))return res.status(401).send('Invalid signature');
+  if(!verifyPaystackWebhook(raw,{modern:req.get('paystack-signature'),legacy:req.get('x-paystack-signature')}))return res.status(401).send('Invalid signature');
   let event;try{event=JSON.parse(raw.toString('utf8'));}catch{return res.status(400).send('Invalid event');}
   const data=event?.data,providerStatus=String(data?.status||'').toLowerCase();
+  if(['refund.pending','refund.processing','refund.processed','refund.failed'].includes(String(event.event||''))){
+    try{return (await applyRefundWebhook(data,event.event))?res.status(200).json({received:true}):res.status(503).json({received:true,reconciled:false});}
+    catch(error){logger.error('payments.refund_webhook_failed',{requestId:req.requestId,error});return res.status(503).json({received:true,reconciled:false});}
+  }
   if(!data?.reference||!['charge.success','charge.failed','charge.abandoned'].includes(String(event.event||'')))return res.status(200).json({received:true});
   const payment=await db.prepare('SELECT * FROM public.payments WHERE reference=? OR provider_ref=?').get(data.reference,data.reference);
   if(!payment)return res.status(200).json({received:true});

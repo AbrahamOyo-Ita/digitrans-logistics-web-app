@@ -4,7 +4,7 @@ import Icon from '../components/Icon';
 import Picture from '../components/Picture';
 import { Button, Card, Field, Input, Select, Textarea } from '../components/UI';
 import { contactDetailsFromSettings, SITE } from '../config/site';
-import { api } from '../lib/api';
+import { api, money } from '../lib/api';
 import { trackEvent } from '../lib/analytics';
 import {
   CITY_BY_SLUG,
@@ -1527,6 +1527,8 @@ function PaymentReturn({ navigate, onLogin }) {
               ? 'review'
               : data.status === 'successful'
                 ? 'success'
+              : data.status === 'pending' || data.status === 'initiated'
+                  ? 'pending'
                 : data.status === 'failed'
                   ? 'failed'
                   : 'error',
@@ -1548,6 +1550,7 @@ function PaymentReturn({ navigate, onLogin }) {
     signin: ['Sign in to verify this payment', 'Sign in with the account that started checkout to verify and reconcile your payment.'],
     missing: ['No payment reference found', 'Return to your DigiTrans workspace to check payment status or retry checkout.'],
     failed: ['Payment was not completed', 'This payment attempt was not completed and has not been marked as paid.'],
+    pending: ['Payment is still being confirmed', 'Keep this reference. We will update your payment history when Paystack confirms the result.'],
     error: ['Payment not confirmed yet', 'The provider has not confirmed a successful payment yet. Retry shortly or open your workspace.'],
   };
 
@@ -1571,23 +1574,24 @@ function PaymentReturn({ navigate, onLogin }) {
             >
               <Icon name={state === 'success' ? 'check' : state === 'review' ? 'clock' : state === 'error' || state === 'failed' ? 'shield' : 'wallet'} size={22} />
             </span>
-            <div className="min-w-0 flex-1">
+            <div className="min-w-0 flex-1" role="status" aria-live="polite">
               <h2 className="text-base font-semibold text-navy">{copy[state]?.[0]}</h2>
               <p className="mt-2 text-[.875rem] leading-6 text-ink-slate">{copy[state]?.[1]}</p>
               {reference && <p className="mt-3 break-all rounded-[4px] bg-paper px-3 py-2 text-[.6875rem] font-medium text-muted">Reference · {reference}</p>}
               {result?.status && <p className="mt-2 text-xs font-medium text-cyan">Status · {result.status.replaceAll('_', ' ')}</p>}
+              {result?.amount != null && <p className="mt-2 text-sm font-semibold text-navy">Amount · {money(result.amount)}</p>}
             </div>
           </div>
           <div className="mt-6 flex flex-wrap gap-2">
             {state === 'signin' && (
               <Button onClick={() => onLogin(`/payment/return?reference=${encodeURIComponent(reference)}`)}>Sign in to verify</Button>
             )}
-            {['error', 'missing'].includes(state) && (
+            {['error', 'missing', 'pending'].includes(state) && (
               <Button variant="outline" onClick={() => setAttempt((value) => value + 1)}>
                 Try verification again
               </Button>
             )}
-            {['success', 'review', 'error', 'missing', 'failed'].includes(state) && (
+            {['success', 'review', 'error', 'missing', 'failed', 'pending'].includes(state) && (
               <Button variant={state === 'success' ? 'primary' : 'outline'} onClick={() => navigate('/workspace')}>
                 Go to your workspace
               </Button>

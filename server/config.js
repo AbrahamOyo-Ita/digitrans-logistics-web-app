@@ -155,6 +155,15 @@ export function validateRuntimeConfig(env = process.env) {
         "PAYMENT_CALLBACK_URL must use the same HTTPS origin as APP_URL.",
       );
   }
+  if (env.PAYSTACK_WEBHOOK_URL) {
+    let webhookUrl;
+    try { webhookUrl=new URL(String(env.PAYSTACK_WEBHOOK_URL).trim()); }
+    catch { throw new Error('PAYSTACK_WEBHOOK_URL must be a valid absolute HTTPS URL.'); }
+    if(webhookUrl.protocol!=='https:'||webhookUrl.username||webhookUrl.password||webhookUrl.hash||webhookUrl.pathname!=='/api/payments/paystack/webhook')
+      throw new Error('PAYSTACK_WEBHOOK_URL must be the secure Paystack webhook endpoint.');
+    if(env.APP_URL&&webhookUrl.origin!==normalizeOrigin(env.APP_URL,{production,label:'APP_URL'}))
+      throw new Error('PAYSTACK_WEBHOOK_URL must use the same HTTPS origin as APP_URL.');
+  }
   getSessionCookieOptions(env);
 }
 

@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { api, money, date, statusLabel } from "../lib/api";
+import { api, money, date, statusLabel, startCheckout } from "../lib/api";
 import { useApiData } from "../lib/hooks";
 import { downloadCsv } from "../lib/csv";
 import { focusRecordElement } from "../lib/focus-record";
@@ -313,14 +313,7 @@ export function InvestorOverview({ navigate, locationSearch = "" }) {
                       <button
                         onClick={async () => {
                           try {
-                            const d = await api("/payments/initiate", {
-                              method: "POST",
-                              body: {
-                                serviceType: "investment",
-                                recordId: a.id,
-                              },
-                            });
-                            window.location.href = d.authorizationUrl;
+                            await startCheckout("investment",a.id);
                           } catch (e) {
                             alert(e.message);
                           }
@@ -484,11 +477,7 @@ export function InvestorApplications({
   }, [focusId, loading, applications]);
   const fund = async (a) => {
     try {
-      const d = await api("/payments/initiate", {
-        method: "POST",
-        body: { serviceType: "investment", recordId: a.id },
-      });
-      window.location.href = d.authorizationUrl;
+      await startCheckout("investment",a.id);
     } catch (e) {
       showToast?.({ type: "error", message: e.message });
     }

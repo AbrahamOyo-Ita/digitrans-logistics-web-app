@@ -38,11 +38,19 @@ export async function api(path,options={}){
   notifyConnection('restored');
   return payload;
 }
+let checkoutPending=false;
 export async function startCheckout(serviceType,recordId){
-  const checkout=await api('/payments/initiate',{method:'POST',body:{serviceType,recordId}});
-  if(!checkout.authorizationUrl)throw new ApiError('The payment provider did not return a checkout link.',502);
-  window.location.assign(checkout.authorizationUrl);
-  return checkout;
+  if(checkoutPending)throw new ApiError('Checkout is already opening. Please wait.',409);
+  checkoutPending=true;
+  try{
+    const availability=await api('/payments/availability');
+    if(!availability.available)throw new ApiError('Online payments are temporarily unavailable. Please try again later.',503);
+    const checkout=await api('/payments/initiate',{method:'POST',body:{serviceType,recordId}});
+    if(!checkout.authorizationUrl)throw new ApiError('The payment provider did not return a checkout link.',502);
+    window.location.assign(checkout.authorizationUrl);
+    window.setTimeout(()=>{checkoutPending=false;},15000);
+    return checkout;
+  }catch(error){checkoutPending=false;throw error;}
 }
 export async function upload(path,file,fields={},fileField='file'){
   const form=new FormData();for(const [k,v] of Object.entries(fields))form.append(k,String(v));form.append(fileField,file);
