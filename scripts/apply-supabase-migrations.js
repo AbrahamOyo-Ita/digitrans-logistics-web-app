@@ -110,7 +110,13 @@ async function applyMigrations(migrations,{url,target,argv,env}){
           console.log(`${migration.filename} already applied; checksum matches.`);
           continue;
         }
-        if(supabaseHistory.rowCount)throw new Error(`Migration ${migration.version} already appears in Supabase history without a matching checksum record; review it manually.`);
+        if(supabaseHistory.rowCount){
+          // Applied through the authenticated Supabase CLI, which keeps only its own
+          // ledger. Readiness accepts that ledger too, so never re-run the SQL here.
+          await client.query('COMMIT');
+          console.log(`${migration.filename} already applied via Supabase CLI history; skipping.`);
+          continue;
+        }
         await client.query(migration.sql);
         const migrationName=migration.filename.slice(13,-4);
         await client.query('INSERT INTO supabase_migrations.schema_migrations(version,name,statements) VALUES ($1,$2,$3)',[

@@ -132,10 +132,21 @@ router.post('/payments/:id/refund',requireAuth,requirePermission('finance.manage
 
 router.post('/payments/reconcile',requireAuth,requirePermission('finance.manage'),async(req,res)=>{
   const minutes=Math.min(1440,Math.max(5,Number(req.body?.olderThanMinutes)||15));
-  const payments=await db.prepare("SELECT reference FROM public.payments WHERE provider='paystack' AND status IN ('pending','initiated','failed') AND created_at<now()-(? * interval '1 minute') ORDER BY created_at ASC LIMIT 50").all(minutes);
+  const payments=await db.prepare("SELECT id,reference,status FROM public.payments WHERE provider='paystack' AND status IN ('pending','initiated','failed') AND created_at<now()-(? * interval '1 minute') ORDER BY created_at ASC LIMIT 50").all(minutes);
   const refunds=await db.prepare("SELECT id,payment_id,provider_id FROM public.refunds WHERE status IN ('pending','processing') AND provider_id IS NOT NULL AND created_at<now()-(? * interval '1 minute') ORDER BY created_at ASC LIMIT 50").all(minutes);
   const result={checked:0,errors:0};
-  for(const payment of payments){try{await verifyPaystackPayment(payment.reference);result.checked++;}catch(error){result.errors++;logger.warn('payments.reconciliation_failed',{reference:payment.reference,error});}}
+  for(const payment of payments){
+    try{await verifyPaystackPayment(payment.reference);result.checked++;}
+    catch(error){
+      // A 'pending' row whose initialize call never reached Paystack is unknown to
+      // Paystack (400/404). It would otherwise block new checkouts for that order forever.
+      if(payment.status==='pending'&&[400,404].includes(error.providerStatus)){
+        await db.prepare("UPDATE public.payments SET status='cancelled',updated_at=now() WHERE id=? AND status='pending'").run(payment.id);
+        result.checked++;continue;
+      }
+      result.errors++;logger.warn('payments.reconciliation_failed',{reference:payment.reference,error});
+    }
+  }
   for(const refund of refunds){try{await reconcileRefund(refund);result.checked++;}catch(error){result.errors++;logger.warn('payments.refund_reconciliation_failed',{refundId:refund.id,error});}}
   res.json(result);
 });

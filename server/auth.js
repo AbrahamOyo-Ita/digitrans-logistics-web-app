@@ -196,7 +196,7 @@ export async function notify(userId,title,message,type='info',relatedId=null){
   if(!userId)return;
   const notificationId=crypto.randomUUID();
   await db.prepare('INSERT INTO public.notifications (id,user_id,title,message,type,related_id) VALUES (?,?,?,?,?,?)').run(notificationId,userId,title,message,type,relatedId);
-  await db.prepare('INSERT INTO public.multichannel_notification_outbox (id,user_id,notification_id,payload) VALUES (?,?,?,CAST(? AS jsonb))').run(crypto.randomUUID(),userId,notificationId,JSON.stringify({title,message,type,relatedId}));
+  await db.prepare("INSERT INTO public.multichannel_notification_outbox (id,user_id,notification_id,channels,payload) VALUES (?,?,?,'{push}',CAST(? AS jsonb))").run(crypto.randomUUID(),userId,notificationId,JSON.stringify({title,message,type,relatedId}));
 }
 
 export async function registerSupabaseUser({email,password,metadata,role,status='pending_verification',redirectTo}={}){

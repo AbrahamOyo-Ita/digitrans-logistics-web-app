@@ -59,6 +59,17 @@ test('current Paystack webhook signature checks timestamp and raw bytes',()=>{
   delete process.env.PAYSTACK_WEBHOOK_SECRET;
 });
 
+test('webhooks fall back to the legacy secret-key signature when the signing secret is absent',()=>{
+  process.env.PAYSTACK_SECRET_KEY='sk_test_payment_hardening';
+  delete process.env.PAYSTACK_WEBHOOK_SECRET;
+  const body=Buffer.from('{"event":"charge.success"}');
+  const legacy=crypto.createHmac('sha512',process.env.PAYSTACK_SECRET_KEY).update(body).digest('hex');
+  const modern=`t=1800000000,v1=whk_test:${'a'.repeat(128)}`;
+  assert.equal(verifyPaystackWebhook(body,{modern,legacy}),true);
+  assert.equal(verifyPaystackWebhook(body,{modern,legacy:'b'.repeat(128)}),false);
+  assert.equal(verifyPaystackWebhook(body,{modern}),false);
+});
+
 test('payment configuration stays closed without a matching mode and key',()=>{
   assert.equal(paymentsAvailable({PAYSTACK_MODE:'test',PAYSTACK_SECRET_KEY:'sk_live_synthetic'}),false);
   assert.equal(paymentsAvailable({PAYSTACK_MODE:'test',PAYSTACK_SECRET_KEY:'sk_test_synthetic',PAYMENTS_ENABLED:'false'}),false);

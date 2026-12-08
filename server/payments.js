@@ -92,9 +92,14 @@ export function verifyPaystackSignature(rawBody,signature){
 export function verifyPaystackWebhook(rawBody,{modern,legacy}={},now=Date.now()){
   if(!Buffer.isBuffer(rawBody))return false;
   const header=String(modern||'').trim();
-  if(!header)return verifyPaystackSignature(rawBody,legacy);
   const secret=String(process.env.PAYSTACK_WEBHOOK_SECRET||'').trim();
-  if(!secret.startsWith('whsec_'))return false;
+  // Without a configured signing secret (or a modern header) the legacy
+  // secret-key HMAC is the only check we can perform; it still authenticates.
+  if(!header||!secret.startsWith('whsec_'))return verifyPaystackSignature(rawBody,legacy);
+  return verifyModernSignature(rawBody,header,secret,now)||verifyPaystackSignature(rawBody,legacy);
+}
+
+function verifyModernSignature(rawBody,header,secret,now){
   const parts=header.split(',').map(part=>part.trim());
   const times=parts.filter(part=>part.startsWith('t='));
   if(times.length!==1||!/^t=\d{10,}$/.test(times[0]))return false;
