@@ -4268,6 +4268,26 @@ export function AdminTeam({ showToast, user }) {
       setBusy("");
     }
   };
+  const revoke = async (invite) => {
+    if (
+      !window.confirm(
+        `Cancel the invitation for ${invite.email}? Their link will stop working immediately.`,
+      )
+    )
+      return;
+    setBusy(`revoke:${invite.id}`);
+    try {
+      const result = await api(`/ops/admin-invitations/${invite.id}/revoke`, {
+        method: "POST",
+      });
+      showToast?.({ title: "Invitation cancelled", message: result.message });
+      reload();
+    } catch (err) {
+      showToast?.({ type: "error", message: err.message });
+    } finally {
+      setBusy("");
+    }
+  };
   const saveRole = async (admin) => {
     const nextRole = roleDrafts[admin.id] || admin.role;
     if (nextRole === admin.role) return;
@@ -4453,14 +4473,26 @@ export function AdminTeam({ showToast, user }) {
                           : ""}
                       </p>
                     </div>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      loading={busy === `resend:${invite.id}`}
-                      onClick={() => resend(invite)}
-                    >
-                      Resend invitation
-                    </Button>
+                    <div className="flex shrink-0 gap-2">
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        loading={busy === `resend:${invite.id}`}
+                        disabled={Boolean(busy)}
+                        onClick={() => resend(invite)}
+                      >
+                        Resend invitation
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        loading={busy === `revoke:${invite.id}`}
+                        disabled={Boolean(busy)}
+                        onClick={() => revoke(invite)}
+                      >
+                        Cancel
+                      </Button>
+                    </div>
                   </div>
                 );
               })}

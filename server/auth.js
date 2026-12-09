@@ -244,6 +244,32 @@ export async function createSupabasePendingAdmin({email,fullName,role}={}){
   catch(error){try{await admin.auth.admin.deleteUser(data.user.id);}catch{}throw error;}
 }
 
+/** Re-arms a never-activated administrator whose invitation was cancelled, so the same email can be invited again. */
+export async function reprovisionSupabasePendingAdmin({userId,email,fullName,role}={}){
+  const address=String(email||'').trim().toLowerCase(),name=String(fullName||'').trim();
+  if(!ADMIN_ROLE_IDS.includes(role))throw Object.assign(new Error('Choose a supported administrative role.'),{status:400});
+  const admin=getSupabaseAdmin(),lookup=await admin.auth.admin.getUserById(userId);
+  if(lookup.error||!lookup.data?.user)throw Object.assign(new Error('Unable to prepare this invitation.'),{status:503});
+  const user=lookup.data.user;
+  if(String(user.email||'').toLowerCase()!==address||!['invited','revoked'].includes(user.app_metadata?.status))throw Object.assign(new Error('An account already exists for this email address.'),{status:409});
+  const {data,error}=await admin.auth.admin.updateUserById(userId,{
+    password:`${crypto.randomBytes(32).toString('base64url')}Aa1!`,email_confirm:true,
+    user_metadata:{...(user.user_metadata||{}),full_name:name},
+    app_metadata:{...(user.app_metadata||{}),role,status:'invited',session_version:crypto.randomUUID()},
+  });
+  if(error)throw authError(error);
+  try{return {user:data.user,token:await sendSupabaseRecovery(address)};}
+  catch(failure){try{await markSupabaseAdminInviteRevoked(userId);}catch{}throw failure;}
+}
+
+/** Blocks sign-in for a cancelled invitation and ends any session it could have produced. */
+export async function markSupabaseAdminInviteRevoked(userId){
+  const admin=getSupabaseAdmin(),lookup=await admin.auth.admin.getUserById(userId);
+  if(lookup.error||!lookup.data?.user)throw authError(lookup.error||new Error('Account could not be found.'));
+  const {error}=await admin.auth.admin.updateUserById(userId,{app_metadata:{...(lookup.data.user.app_metadata||{}),status:'revoked',session_version:crypto.randomUUID()}});
+  if(error)throw authError(error);
+}
+
 export async function acceptAdminInvitation({invitationId,email,token,password,ip,requestId,userAgent}={},dependencies={}){
   const database=dependencies.database||db;
   const createUserClient=dependencies.createUserClient||createSupabaseUserClient;

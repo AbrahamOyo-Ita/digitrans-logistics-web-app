@@ -11,6 +11,8 @@ import {
   audit,
   revokeAllSessions,
   createSupabasePendingAdmin,
+  reprovisionSupabasePendingAdmin,
+  markSupabaseAdminInviteRevoked,
   sendSupabaseRecovery,
 } from "../auth.js";
 import { getSupabaseAdmin } from "../supabase.js";
@@ -2727,17 +2729,36 @@ router.post(
             "APP_URL must be a valid public HTTPS origin before sending administrator invitations.",
         });
     }
-    if (
-      await db
-        .prepare("SELECT id FROM public.users WHERE lower(email)=?")
-        .get(email)
-    )
+    const existing = await db
+      .prepare(
+        `SELECT u.id,u.role,u.status,
+      EXISTS (SELECT 1 FROM public.admin_invitations i WHERE i.auth_user_id=u.id AND i.status='revoked') revoked_invite,
+      EXISTS (SELECT 1 FROM public.admin_invitations i WHERE i.auth_user_id=u.id AND i.status<>'revoked') live_invite
+    FROM public.users u WHERE lower(u.email)=?`,
+      )
+      .get(email);
+    // A cancelled invitation leaves a deactivated, never-activated account behind;
+    // inviting the same address again reuses it instead of locking the email out.
+    const reuse =
+      existing &&
+      ADMIN_ROLE_IDS.includes(existing.role) &&
+      existing.status === "deactivated" &&
+      existing.revoked_invite &&
+      !existing.live_invite;
+    if (existing && !reuse)
       return res
         .status(409)
         .json({ error: "An account already exists for this email address." });
     let provisioned;
     try {
-      provisioned = await createSupabasePendingAdmin({ email, fullName, role });
+      provisioned = reuse
+        ? await reprovisionSupabasePendingAdmin({
+            userId: existing.id,
+            email,
+            fullName,
+            role,
+          })
+        : await createSupabasePendingAdmin({ email, fullName, role });
     } catch (error) {
       return res
         .status(error?.status || 409)
@@ -2756,16 +2777,38 @@ router.post(
       .digest("hex");
     try {
       const saveInvitation = db.transaction(async () => {
-        await db
-          .prepare(
-            `INSERT INTO public.users(id,email,phone,role,status,email_verified) VALUES (?,?,NULL,?,'pending_verification',0)`,
-          )
-          .run(provisioned.user.id, email, role);
-        await db
-          .prepare(
-            "INSERT INTO public.profiles(user_id,full_name) VALUES (?,?)",
-          )
-          .run(provisioned.user.id, fullName);
+        if (reuse) {
+          const revived = await db
+            .prepare(
+              `UPDATE public.users SET role=?,status='pending_verification',email_verified=0,updated_at=now()
+          WHERE id=? AND status='deactivated'`,
+            )
+            .run(role, provisioned.user.id);
+          if (revived.changes !== 1)
+            throw Object.assign(
+              new Error(
+                "This account changed while the invitation was prepared. Refresh and retry.",
+              ),
+              { status: 409 },
+            );
+          await db
+            .prepare(
+              `INSERT INTO public.profiles(user_id,full_name) VALUES (?,?)
+          ON CONFLICT (user_id) DO UPDATE SET full_name=excluded.full_name`,
+            )
+            .run(provisioned.user.id, fullName);
+        } else {
+          await db
+            .prepare(
+              `INSERT INTO public.users(id,email,phone,role,status,email_verified) VALUES (?,?,NULL,?,'pending_verification',0)`,
+            )
+            .run(provisioned.user.id, email, role);
+          await db
+            .prepare(
+              "INSERT INTO public.profiles(user_id,full_name) VALUES (?,?)",
+            )
+            .run(provisioned.user.id, fullName);
+        }
         await db
           .prepare(
             `INSERT INTO public.admin_invitations(id,email,full_name,role,auth_user_id,invited_by,status)
@@ -2798,7 +2841,8 @@ router.post(
       await saveInvitation();
     } catch (error) {
       try {
-        await getSupabaseAdmin().auth.admin.deleteUser(provisioned.user.id);
+        if (reuse) await markSupabaseAdminInviteRevoked(provisioned.user.id);
+        else await getSupabaseAdmin().auth.admin.deleteUser(provisioned.user.id);
       } catch {}
       if (error?.status)
         return res.status(error.status).json({ error: error.message });
@@ -3030,6 +3074,81 @@ router.post(
             "The invitation remains pending, but email was not confirmed. Resend it again when ready.",
         });
     }
+  },
+);
+
+router.post(
+  "/ops/admin-invitations/:id/revoke",
+  requireAuth,
+  requireRole("super_admin"),
+  async (req, res) => {
+    const invite = await db
+      .prepare(
+        `SELECT id,email,full_name,role,status,auth_user_id FROM public.admin_invitations
+    WHERE id=? AND status IN ('pending','delivery_failed')`,
+      )
+      .get(req.params.id);
+    if (!invite)
+      return res
+        .status(404)
+        .json({ error: "A pending invitation was not found." });
+    try {
+      const revoke = db.transaction(async () => {
+        const updated = await db
+          .prepare(
+            `UPDATE public.admin_invitations SET status='revoked',revoked_at=now(),updated_at=now()
+        WHERE id=? AND status IN ('pending','delivery_failed')`,
+          )
+          .run(invite.id);
+        if (updated.changes !== 1)
+          throw Object.assign(
+            new Error("This invitation was already accepted or cancelled."),
+            { status: 409 },
+          );
+        await db
+          .prepare(
+            "UPDATE public.admin_invitation_tokens SET revoked_at=now() WHERE invitation_id=? AND used_at IS NULL AND revoked_at IS NULL",
+          )
+          .run(invite.id);
+        await db
+          .prepare(
+            "UPDATE public.users SET status='deactivated',updated_at=now() WHERE id=? AND status='pending_verification'",
+          )
+          .run(invite.auth_user_id);
+        await audit(
+          req.user,
+          "admin.invitation_revoked",
+          "admin_invitation",
+          invite.id,
+          { status: invite.status },
+          { email: invite.email, role: invite.role, status: "revoked" },
+          "Super Administrator cancelled the invitation.",
+          req.ip,
+        );
+      });
+      await revoke();
+    } catch (error) {
+      return res
+        .status(error?.status || 409)
+        .json({
+          error: error?.status
+            ? error.message
+            : "The invitation could not be cancelled.",
+        });
+    }
+    // The database already refuses this account; also void it in Supabase Auth.
+    await markSupabaseAdminInviteRevoked(invite.auth_user_id).catch((error) =>
+      logger.warn("admin.invitation_revoke_auth_sync_failed", {
+        requestId: req.requestId,
+        invitationId: invite.id,
+        status: error?.status || 503,
+      }),
+    );
+    res.json({
+      id: invite.id,
+      status: "revoked",
+      message: `Invitation for ${invite.email} cancelled. You can invite this address again.`,
+    });
   },
 );
 
