@@ -825,6 +825,11 @@ export function Toast({ toast, onClose }) {
 export function Modal({ title, description, onClose, children, wide = false }) {
   const dialogRef = useRef(null);
   const titleId = useId();
+  // Parents usually pass an inline onClose, which is a new function on every
+  // render. Read it through a ref so typing in a field never re-runs the
+  // mount effect (which would steal focus back to the first control).
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   useEffect(() => {
     const previous = document.activeElement;
     const dialog = dialogRef.current;
@@ -833,11 +838,14 @@ export function Modal({ title, description, onClose, children, wide = false }) {
         'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
       ) || []),
     ];
-    focusable()[0]?.focus();
+    const firstField = dialog?.querySelector(
+      'input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled])',
+    );
+    (firstField || focusable()[0])?.focus();
     const keydown = (event) => {
       if (event.key === "Escape") {
         event.preventDefault();
-        onClose?.();
+        onCloseRef.current?.();
       }
       if (event.key !== "Tab") return;
       const controls = focusable();
@@ -859,7 +867,7 @@ export function Modal({ title, description, onClose, children, wide = false }) {
       document.body.style.overflow = "";
       previous?.focus?.();
     };
-  }, [onClose]);
+  }, []);
   return (
     <div
       className="fixed inset-0 z-[90] flex items-end justify-center bg-ink/45 p-0 backdrop-blur-sm sm:items-center sm:p-5"

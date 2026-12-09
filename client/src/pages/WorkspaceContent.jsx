@@ -6,6 +6,7 @@ import Icon from '../components/Icon';
 import {notificationHref} from '../../../shared/notification-links.js';
 import {workspacePath} from '../../../shared/workspace-links.js';
 import PaymentsView from './PaymentsView';
+import ProfilePhotoCard from '../components/ProfilePhotoCard';
 import {BookingForm,DeliveryList,MarketRunsView,WaybillsView,ProfileView,DocumentsView,SupportView} from './CustomerViews';
 import {ADMIN_ROLE_IDS} from '../../../shared/roles.js';
 import {RiderOverview,RiderJobsPage,RiderEarnings,RiderProfile} from './RiderViews';
@@ -33,7 +34,7 @@ function NotificationsView({user,navigate}){
  return <><PageTitle eyebrow="Account activity" title="Notifications" description="Open an update to jump to its delivery, payment, request or support conversation." action={<Button variant="outline" onClick={readAll}>Mark all as read</Button>}/>{loading?<Loading/>:error?<p className="text-sm text-rose-600">{error}</p>:!data?.notifications?.length?<Empty icon="bell" title="Nothing new" description="Important activity will appear here."/>:<div className="space-y-2">{data.notifications.map(n=><button key={n.id} onClick={()=>open(n)} className={`block w-full rounded-xl border p-4 text-left ${n.is_read?'border-slate-200 bg-white':'border-brand-100 bg-brand-50/50'}`}><div className="flex items-center justify-between gap-3"><p className="text-sm font-bold text-ink">{n.title}</p>{!n.is_read&&<span className="h-2 w-2 rounded-full bg-brand-600"/>}</div><p className="mt-1 text-xs leading-5 text-slate-500">{n.message}</p><p className="mt-2 text-[10px] text-slate-400">{new Date(n.created_at).toLocaleString('en-NG')}</p></button>)}</div>}</>;
 }
 
-export default function WorkspaceContent({user,page,navigate,showToast,locationSearch=''}){
+export default function WorkspaceContent({user,page,navigate,showToast,locationSearch='',onUserChange}){
  const role=user.role,isAdmin=ADMIN_ROLE_IDS.includes(role),permissions=new Set(user.permissions||[]);
  const can=key=>role==='super_admin'||permissions.has(key);
  if(page==='access-denied'||page==='no-access')return <Card className="mx-auto max-w-xl"><div className="flex items-start gap-3"><span className="grid h-10 w-10 shrink-0 place-items-center rounded-xl bg-amber-50 text-amber-700"><Icon name="shield"/></span><div><h2 className="text-sm font-bold text-ink">{page==='no-access'?'No administrator permissions assigned':'This section is not available to your position'}</h2><p className="mt-1 text-xs leading-5 text-slate-500">{page==='no-access'?'Ask a Super Administrator to assign the permissions you need.':'Your assigned permissions do not include this section. Ask a Super Administrator if your access should change.'}</p></div></div></Card>;
@@ -60,10 +61,11 @@ export default function WorkspaceContent({user,page,navigate,showToast,locationS
  if(page==='jobs')return <RiderJobsPage showToast={showToast} navigate={navigate} locationSearch={locationSearch}/>;
  if(page==='earnings')return <RiderEarnings showToast={showToast} navigate={navigate} locationSearch={locationSearch}/>;
  if(page==='profile'){
-  if(role==='rider')return <RiderProfile user={user} showToast={showToast}/>;
-  if(role==='vendor')return <VendorProfile showToast={showToast}/>;
-  if(role==='investor')return <InvestorProfile user={user} showToast={showToast}/>;
-  return <ProfileView user={user} showToast={showToast}/>;
+  const photo=<ProfilePhotoCard user={user} onUserChange={onUserChange} showToast={showToast}/>;
+  if(role==='rider')return <>{photo}<RiderProfile user={user} showToast={showToast}/></>;
+  if(role==='vendor')return <>{photo}<VendorProfile showToast={showToast}/></>;
+  if(role==='investor')return <>{photo}<InvestorProfile user={user} showToast={showToast}/></>;
+  return <>{photo}<ProfileView user={user} showToast={showToast}/></>;
  }
  if(page==='documents')return <DocumentsView user={user} showToast={showToast}/>;
  if(page==='support')return isAdmin?<OpsSupport showToast={showToast} navigate={navigate} locationSearch={locationSearch}/>:<SupportView user={user} showToast={showToast} navigate={navigate} locationSearch={locationSearch}/>;

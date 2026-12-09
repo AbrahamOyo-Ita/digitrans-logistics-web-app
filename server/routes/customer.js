@@ -236,11 +236,8 @@ router.post('/market-runs', requireAuth, requireRole('customer','student'), asyn
 
 router.get('/market-runs', requireAuth, async (req, res) => {
   const isOps=await userHasPermission(req.user,'market_runs.manage');
-  const rows=isOps?await db.prepare(`SELECT m.*,COALESCE((SELECT p.status FROM payments p WHERE p.market_run_id=m.id ORDER BY p.created_at DESC LIMIT 1),'pending') payment_status FROM market_runs m ORDER BY m.created_at DESC LIMIT 100`).all():await db.prepare(`SELECT m.*,COALESCE((SELECT p.status FROM payments p WHERE p.market_run_id=m.id ORDER BY p.created_at DESC LIMIT 1),'pending') payment_status FROM market_runs m WHERE m.customer_id=? ORDER BY m.created_at DESC`).all(req.user.id);
-  const result=await Promise.all(rows.map(async row => ({
-    ...row,
-    items:await db.prepare('SELECT item_name name,quantity,unit,brand,description FROM market_run_items WHERE market_run_id=?').all(row.id)
-  })));
+  const rows=isOps?await db.prepare(`SELECT m.*,COALESCE((SELECT p.status FROM payments p WHERE p.market_run_id=m.id ORDER BY p.created_at DESC LIMIT 1),'pending') payment_status,COALESCE((SELECT json_agg(json_build_object('name',i.item_name,'quantity',i.quantity,'unit',i.unit,'brand',i.brand,'description',i.description) ORDER BY i.id) FROM market_run_items i WHERE i.market_run_id=m.id),'[]'::json) items FROM market_runs m ORDER BY m.created_at DESC LIMIT 100`).all():await db.prepare(`SELECT m.*,COALESCE((SELECT p.status FROM payments p WHERE p.market_run_id=m.id ORDER BY p.created_at DESC LIMIT 1),'pending') payment_status,COALESCE((SELECT json_agg(json_build_object('name',i.item_name,'quantity',i.quantity,'unit',i.unit,'brand',i.brand,'description',i.description) ORDER BY i.id) FROM market_run_items i WHERE i.market_run_id=m.id),'[]'::json) items FROM market_runs m WHERE m.customer_id=? ORDER BY m.created_at DESC`).all(req.user.id);
+  const result=rows.map(row=>({...row,items:typeof row.items==='string'?JSON.parse(row.items):row.items||[]}));
   res.json({marketRuns:result});
 });
 
@@ -349,19 +346,48 @@ router.post('/market-runs/:id/approve',requireAuth,requireRole('customer','stude
   if(!m||m.customer_id!==req.user.id)return res.status(404).json({error:'Market Run not found.'});
   if(m.status!=='awaiting_customer_approval')return res.status(409).json({error:'There is no estimate awaiting your approval.'});
   const approved=req.body?.approved===true,status=approved?'approved':'cancelled';
-  await db.prepare("UPDATE market_runs SET status=?,updated_at=now() WHERE id=?").run(status,m.id);
+  // The customer approves the exact total they were shown. If operations revised
+  // the estimate in the meantime, refuse rather than approve a different price.
+  if(approved&&req.body?.expectedTotal!==undefined&&Number(req.body.expectedTotal)!==Number(m.final_total))return res.status(409).json({error:'This estimate was just updated. Review the new total before approving.'});
+  const changed=await db.prepare("UPDATE market_runs SET status=?,updated_at=now() WHERE id=? AND status='awaiting_customer_approval'").run(status,m.id);
+  if(!changed.changes)return res.status(409).json({error:'This estimate was just updated. Refresh and review it again.'});
   await notify(req.user.id,approved?'Estimate approved':'Market Run cancelled',approved?`Your estimate of ${formatKobo(m.final_total)} has been approved.`:'The Market Run was cancelled.','market_run',m.id);
   await notifyPermissionUsers('market_runs.manage', approved ? 'Market Run estimate approved' : 'Market Run cancelled', approved ? `Customer approved estimate for ${m.reference} (${formatKobo(m.final_total)}).` : `Customer cancelled Market Run ${m.reference}.`, 'market_run', m.id);
   await audit(req.user,'market_run.customer_decision','market_run',m.id,{status:m.status},{status},null,req.ip);
   await flushTransactionalEmailOutboxBestEffort();
   res.json({status});
 });
+router.post('/market-runs/:id/counter',requireAuth,requireRole('customer','student'),async (req, res) => {
+  const m=await db.prepare('SELECT * FROM market_runs WHERE id=? OR reference=?').get(req.params.id,req.params.id);
+  if(!m||m.customer_id!==req.user.id)return res.status(404).json({error:'Market Run not found.'});
+  if(m.status!=='awaiting_customer_approval')return res.status(409).json({error:'There is no estimate awaiting your response.'});
+  const reason=String(req.body?.reason||'').trim();
+  if(reason.length<5||reason.length>1000)return res.status(400).json({error:'Tell us what you would like changed (at least 5 characters).'});
+  let proposed=null;
+  if(req.body?.proposedTotal!==undefined&&req.body?.proposedTotal!==null&&String(req.body.proposedTotal).trim()!==''){
+    try{proposed=nairaToKobo(req.body.proposedTotal);}catch{return res.status(400).json({error:'Enter the amount you would like to pay in Naira.'});}
+    if(!Number.isSafeInteger(proposed)||proposed<=0)return res.status(400).json({error:'Enter the amount you would like to pay in Naira.'});
+    if(proposed>=Number(m.final_total))return res.status(400).json({error:`Your proposed amount should be lower than the current estimate of ${formatKobo(m.final_total)}.`});
+  }
+  const changed=await db.prepare("UPDATE market_runs SET status='customer_countered',customer_counter_amount=?,customer_counter_reason=?,customer_counter_at=now(),updated_at=now() WHERE id=? AND status='awaiting_customer_approval'").run(proposed,reason,m.id);
+  if(!changed.changes)return res.status(409).json({error:'This estimate was just updated. Refresh and review it again.'});
+  const summary=proposed?`proposed ${formatKobo(proposed)} instead of ${formatKobo(m.final_total)}`:'requested changes to the estimate';
+  await notify(req.user.id,'Change request sent',`We have shared your request on ${m.reference} with our team. You will be notified as soon as they respond.`,'market_run',m.id);
+  await notifyPermissionUsers('market_runs.manage','Market Run change requested',`Customer ${summary} on ${m.reference}: "${reason.slice(0,160)}"`,'market_run',m.id);
+  await audit(req.user,'market_run.customer_countered','market_run',m.id,{status:m.status,total:m.final_total},{status:'customer_countered',proposedTotal:proposed},reason,req.ip);
+  await flushTransactionalEmailOutboxBestEffort();
+  res.json({status:'customer_countered',proposedTotal:proposed});
+});
 router.post('/market-runs/:id/cancel',requireAuth,requireRole('customer','student'),async (req, res) => {
   const m=await db.prepare('SELECT * FROM market_runs WHERE id=? OR reference=?').get(req.params.id,req.params.id);
   if(!m||m.customer_id!==req.user.id)return res.status(404).json({error:'Market Run not found.'});
-  if(!['submitted','under_review','awaiting_customer_approval'].includes(m.status))return res.status(409).json({error:'This Market Run can no longer be cancelled.'});
-  await db.prepare("UPDATE market_runs SET status='cancelled',updated_at=now() WHERE id=?").run(m.id);
-  await audit(req.user,'market_run.cancelled','market_run',m.id,{status:m.status},{status:'cancelled'},String(req.body?.reason||''),req.ip);
+  const cancellable=['submitted','under_review','awaiting_customer_approval','customer_countered'];
+  if(!cancellable.includes(m.status))return res.status(409).json({error:'This Market Run can no longer be cancelled. Contact support if you need help.'});
+  const reason=String(req.body?.reason||'').trim().slice(0,1000);
+  const changed=await db.prepare(`UPDATE market_runs SET status='cancelled',updated_at=now() WHERE id=? AND status IN ('submitted','under_review','awaiting_customer_approval','customer_countered')`).run(m.id);
+  if(!changed.changes)return res.status(409).json({error:'This Market Run was just updated. Refresh and try again.'});
+  await notifyPermissionUsers('market_runs.manage','Market Run cancelled by customer',`${m.reference} was cancelled${reason?`: "${reason.slice(0,160)}"`:'.'}`,'market_run',m.id);
+  await audit(req.user,'market_run.cancelled','market_run',m.id,{status:m.status},{status:'cancelled'},reason,req.ip);
   await flushTransactionalEmailOutboxBestEffort();
   res.json({status:'cancelled'});
 });

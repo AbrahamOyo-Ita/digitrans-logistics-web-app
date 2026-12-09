@@ -18,6 +18,11 @@ import { isEmailConfigured, sendEmail } from "../email.js";
 import { createAdminInviteEmailTemplate } from "../email-templates.js";
 import { sanitizeAuditRecord, verifyAuditHistory } from "../audit.js";
 import { ADMIN_ROLE_IDS, ADMIN_ROLE_LABELS } from "../../shared/roles.js";
+import {
+  MARKET_RUN_ESTIMATE_STATUSES,
+  MARKET_RUN_REQUIRES_PAYMENT,
+  canMoveMarketRun,
+} from "../../shared/market-run-flow.js";
 import { missingPermissionDependencies } from "../../shared/permissions.js";
 import { workspacePath } from "../../shared/workspace-links.js";
 import {
@@ -1771,7 +1776,9 @@ router.get(
     );
     const rows = await db
       .prepare(
-        `SELECT m.*,p.full_name customer_name,COALESCE((SELECT pay.status FROM payments pay WHERE pay.market_run_id=m.id ORDER BY pay.created_at DESC LIMIT 1),'pending') payment_status
+        `SELECT m.*,p.full_name customer_name,COALESCE((SELECT pay.status FROM payments pay WHERE pay.market_run_id=m.id ORDER BY pay.created_at DESC LIMIT 1),'pending') payment_status,
+      COALESCE((SELECT json_agg(json_build_object('id',i.id,'name',i.item_name,'quantity',i.quantity,'unit',i.unit,'brand',i.brand,'description',i.description) ORDER BY i.id) FROM market_run_items i WHERE i.market_run_id=m.id),'[]'::json) items,
+      COALESCE((SELECT json_agg(json_build_object('id',e.id,'item_name',e.item_name,'amount',e.amount,'receipt_path',e.receipt_path,'status',e.status,'created_at',e.created_at) ORDER BY e.created_at DESC) FROM market_run_expenses e WHERE e.market_run_id=m.id),'[]'::json) expenses
     FROM market_runs m LEFT JOIN profiles p ON p.user_id=m.customer_id
     WHERE (CAST(? AS text) IS NULL OR m.status=?)
       AND (CAST(? AS text) IS NULL OR m.reference ILIKE ? OR m.contact_name ILIKE ? OR m.delivery_location ILIKE ? OR COALESCE(p.full_name,'') ILIKE ? OR EXISTS(SELECT 1 FROM market_run_items mri WHERE mri.market_run_id=m.id AND mri.item_name ILIKE ?))
@@ -1795,21 +1802,13 @@ router.get(
         limit,
         offset,
       );
-    const marketRuns = await Promise.all(
-      rows.map(async (m) => ({
-        ...m,
-        items: await db
-          .prepare(
-            "SELECT id,item_name name,quantity,unit,brand,description FROM market_run_items WHERE market_run_id=?",
-          )
-          .all(m.id),
-        expenses: await db
-          .prepare(
-            "SELECT id,item_name,amount,receipt_path,status,created_at FROM market_run_expenses WHERE market_run_id=? ORDER BY created_at DESC",
-          )
-          .all(m.id),
-      })),
-    );
+    const parseJson = (value) =>
+      typeof value === "string" ? JSON.parse(value) : value || [];
+    const marketRuns = rows.map((m) => ({
+      ...m,
+      items: parseJson(m.items),
+      expenses: parseJson(m.expenses),
+    }));
     res.json({
       marketRuns,
       page,
@@ -1828,6 +1827,11 @@ router.post(
       .prepare("SELECT * FROM market_runs WHERE id=?")
       .get(req.params.id);
     if (!m) return res.status(404).json({ error: "Market Run not found." });
+    if (!MARKET_RUN_ESTIMATE_STATUSES.includes(m.status))
+      return res.status(409).json({
+        error:
+          "The customer has already agreed a price for this Market Run, so the estimate is locked.",
+      });
     let items, fee;
     try {
       items = nairaToKobo(req.body?.estimatedItemsCost);
@@ -1853,14 +1857,18 @@ router.post(
     const total = items + fee;
     await db
       .prepare(
-        "UPDATE market_runs SET estimated_items_cost=?,service_fee=?,final_total=?,status='awaiting_customer_approval',updated_at=now() WHERE id=?",
+        `UPDATE market_runs SET estimated_items_cost=?,service_fee=?,final_total=?,status='awaiting_customer_approval',
+          customer_counter_amount=NULL,customer_counter_reason=NULL,customer_counter_at=NULL,updated_at=now()
+          WHERE id=? AND status IN ('submitted','under_review','awaiting_customer_approval','customer_countered')`,
       )
       .run(items, fee, total, m.id);
     if (m.customer_id)
       await notify(
         m.customer_id,
-        "Market Run estimate ready",
-        `Review the estimate for ${m.reference}: ${formatKobo(total)}.`,
+        m.status === "customer_countered"
+          ? "Revised Market Run estimate"
+          : "Market Run estimate ready",
+        `Review the ${m.status === "customer_countered" ? "revised " : ""}estimate for ${m.reference}: ${formatKobo(total)} (items ${formatKobo(items)} + service fee ${formatKobo(fee)}).`,
         "market_run",
         m.id,
       );
@@ -1977,6 +1985,54 @@ router.post(
   },
 );
 router.post(
+  "/ops/market-runs/:id/accept-counter",
+  requireAuth,
+  requirePermission("market_runs.manage"),
+  async (req, res) => {
+    const m = await db
+      .prepare("SELECT * FROM market_runs WHERE id=?")
+      .get(req.params.id);
+    if (!m) return res.status(404).json({ error: "Market Run not found." });
+    if (m.status !== "customer_countered" || !m.customer_counter_amount)
+      return res.status(409).json({
+        error: "There is no customer price proposal to accept on this Market Run.",
+      });
+    const total = Number(m.customer_counter_amount),
+      items = Math.min(Number(m.estimated_items_cost || 0), total),
+      fee = total - items;
+    const changed = await db
+      .prepare(
+        `UPDATE market_runs SET estimated_items_cost=?,service_fee=?,final_total=?,status='approved',updated_at=now()
+         WHERE id=? AND status='customer_countered' AND customer_counter_amount=?`,
+      )
+      .run(items, fee, total, m.id, total);
+    if (!changed.changes)
+      return res
+        .status(409)
+        .json({ error: "This Market Run was just updated. Refresh and try again." });
+    if (m.customer_id)
+      await notify(
+        m.customer_id,
+        "Your price was accepted",
+        `We accepted ${formatKobo(total)} for ${m.reference}. You can now complete payment so shopping can begin.`,
+        "market_run",
+        m.id,
+      );
+    await audit(
+      req.user,
+      "market_run.counter_accepted",
+      "market_run",
+      m.id,
+      { status: m.status, total: m.final_total },
+      { status: "approved", total },
+      String(req.body?.reason || ""),
+      req.ip,
+    );
+    await flushTransactionalEmailOutboxBestEffort();
+    res.json({ status: "approved", total });
+  },
+);
+router.post(
   "/ops/market-runs/:id/status",
   requireAuth,
   requirePermission("market_runs.manage"),
@@ -1991,6 +2047,7 @@ router.post(
       "submitted",
       "under_review",
       "awaiting_customer_approval",
+      "customer_countered",
       "approved",
       "agent_assigned",
       "shopping_in_progress",
@@ -2003,13 +2060,28 @@ router.post(
       "cancelled",
       "rejected",
     ];
-    if (
-      !statuses.includes(next) ||
-      ["delivered", "cancelled", "rejected"].includes(m.status)
-    )
-      return res
-        .status(409)
-        .json({ error: "This Market Run cannot move to that status." });
+    if (!statuses.includes(next) || !canMoveMarketRun(m.status, next))
+      return res.status(409).json({
+        error: `A Market Run cannot move from ${m.status.replaceAll("_", " ")} to ${next.replaceAll("_", " ")}.`,
+      });
+    const paymentStatus =
+      (
+        await db
+          .prepare(
+            "SELECT status FROM payments WHERE market_run_id=? ORDER BY created_at DESC LIMIT 1",
+          )
+          .get(m.id)
+      )?.status || "pending";
+    if (MARKET_RUN_REQUIRES_PAYMENT.includes(next) && paymentStatus !== "successful")
+      return res.status(409).json({
+        error:
+          "Procurement starts only after the customer's payment is verified.",
+      });
+    if (next === "cancelled" && ["successful", "under_review"].includes(paymentStatus))
+      return res.status(409).json({
+        error:
+          "This Market Run has a verified payment. Refund it from Payments before cancelling.",
+      });
     if (["rejected", "cancelled"].includes(next) && reason.length < 3)
       return res
         .status(400)
@@ -2021,9 +2093,15 @@ router.post(
           error:
             "Link the completed delivery reference before closing this Market Run.",
         });
-    await db
-      .prepare("UPDATE market_runs SET status=?,updated_at=now() WHERE id=?")
-      .run(next, m.id);
+    const moved = await db
+      .prepare(
+        "UPDATE market_runs SET status=?,updated_at=now() WHERE id=? AND status=?",
+      )
+      .run(next, m.id, m.status);
+    if (!moved.changes)
+      return res
+        .status(409)
+        .json({ error: "This Market Run was just updated. Refresh and try again." });
     if (m.customer_id)
       await notify(
         m.customer_id,

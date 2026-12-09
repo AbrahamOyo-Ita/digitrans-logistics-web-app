@@ -18,7 +18,12 @@ export function mediaUrl(path){
   return `${apiOrigin}${normalized}`;
 }
 
+// When this tab last changed server state. Notifications created by the person's
+// own action arrive right after it; the workspace adds those quietly.
+let lastWrite=0;
+export const lastWriteAt=()=>lastWrite;
 export async function api(path,options={}){
+  if(options.method&&String(options.method).toUpperCase()!=='GET')lastWrite=Date.now();
   const headers={...(options.body&&!(options.body instanceof FormData)?{'Content-Type':'application/json'}:{}),...(options.headers||{})};
   let res;
   try{

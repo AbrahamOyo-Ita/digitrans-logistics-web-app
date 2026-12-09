@@ -108,8 +108,13 @@ async function enrichTickets(tickets,user,staff){
 }
 
 router.get('/notifications',requireAuth,async (req, res) => {
-  const rows=await db.prepare('SELECT id,title,message,type,related_id,is_read,created_at FROM notifications WHERE user_id=? ORDER BY created_at DESC LIMIT 100').all(req.user.id);
-  res.json({notifications:rows,unread:rows.filter(n=>!n.is_read).length});
+  // The workspace polls with a small limit; the unread count always covers every row.
+  const limit=Math.min(100,Math.max(1,Number.parseInt(req.query?.limit,10)||100));
+  const [rows,count]=await Promise.all([
+    db.prepare('SELECT id,title,message,type,related_id,is_read,created_at FROM notifications WHERE user_id=? ORDER BY created_at DESC LIMIT ?').all(req.user.id,limit),
+    db.prepare('SELECT count(*)::int unread FROM notifications WHERE user_id=? AND is_read=0').get(req.user.id),
+  ]);
+  res.json({notifications:rows,unread:Number(count?.unread||0)});
 });
 router.patch('/notifications/:id/read',requireAuth,async (req, res) => {
   const result=await db.prepare('UPDATE notifications SET is_read=1 WHERE id=? AND user_id=?').run(req.params.id,req.user.id);

@@ -300,6 +300,7 @@ export default function App({ initialPathname = null, initialSearch = "" }) {
           onLogout={logout}
           showToast={showToast}
           locationSearch={location.search}
+          onUserChange={(next) => next && setUser(next)}
         />
       </Suspense>
     );

@@ -23,7 +23,10 @@ router.post('/payments/initiate',requireAuth,requireRole('customer','student','v
   if(type==='delivery'){
     const d=await db.prepare('SELECT * FROM deliveries WHERE id=?').get(recordId);if(!d)return res.status(404).json({error:'Delivery not found.'});
     if(d.customer_id!==req.user.id&&d.vendor_id!==req.user.id)return res.status(404).json({error:'Delivery not found.'});
-    if(!['pending_confirmation','awaiting_assignment'].includes(d.status))return res.status(409).json({error:'This delivery is not awaiting payment.'});
+    // A delivery stays payable until it is cancelled or fails, so a customer is
+    // never left unable to settle a fare once a rider has been assigned.
+    if(d.payment_status==='successful')return res.status(409).json({error:'This delivery has already been paid.'});
+    if(['cancelled','delivery_failed','returned'].includes(d.status))return res.status(409).json({error:'This delivery is not awaiting payment.'});
     owner=d.customer_id||d.vendor_id;amount=d.fee;relation={delivery_id:d.id};
   }else if(type==='waybill'){
     const w=await db.prepare('SELECT * FROM waybills WHERE id=?').get(recordId);if(!w||w.customer_id!==req.user.id)return res.status(404).json({error:'Waybill not found.'});

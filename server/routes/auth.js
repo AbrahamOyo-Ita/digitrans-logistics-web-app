@@ -10,6 +10,8 @@ import {getSessionCookieOptions} from '../config.js';
 import {logger} from '../logger.js';
 import {getSupabaseAdmin,readSupabaseConfig} from '../supabase.js';
 import {PUBLIC_SIGNUP_ROLES} from '../../shared/roles.js';
+import {imageUpload} from '../uploads.js';
+import {PRIVATE_BUCKETS,uploadPrivateImage,createPrivateSignedUrl,deletePrivateObject} from '../storage.js';
 
 const router=asyncRouter();
 const sessionCookieOptions=getSessionCookieOptions();
@@ -62,6 +64,10 @@ async function publicProfile(userId){
   user.role_label=roleInfo?.description||user.role;
   user.permissions=(await db.prepare(`SELECT p.key FROM public.role_permissions rp JOIN public.permissions p ON p.id=rp.permission_id WHERE rp.role_id=? ORDER BY p.key`).all(user.role)).map(row=>row.key);
   delete user.investor_address;delete user.vendor_approval_status;delete user.vendor_rejection_reason;delete user.student_verification_status;
+  // The photo is private; the browser loads it through /auth/profile/photo, which
+  // redirects to a short-lived signed link. The version busts the image cache.
+  user.profile_photo_url=user.profile_photo?`/api/auth/profile/photo?v=${crypto.createHash('sha256').update(user.profile_photo).digest('hex').slice(0,12)}`:null;
+  delete user.profile_photo;
   return user;
 }
 function appOrigin(req){
@@ -385,6 +391,32 @@ router.patch('/profile',async(req,res)=>{
   if(fullName.length<2||fullName.length>100)return res.status(400).json({error:'Enter a valid full name.'});
   await db.prepare('UPDATE public.profiles SET full_name=?,address=?,updated_at=now() WHERE user_id=?').run(fullName,address||null,user.id);
   res.json({user:await publicProfile(user.id),message:'Profile updated.'});
+});
+const PROFILE_PHOTO_BUCKET=PRIVATE_BUCKETS.profilePhoto;
+router.post('/profile/photo',async(req,res)=>{
+  const user=await currentUser(req);if(!user)return res.status(401).json({error:'Unauthenticated'});
+  await new Promise((resolve,reject)=>imageUpload.single('file')(req,res,err=>err?reject(Object.assign(err,{status:err.code==='LIMIT_FILE_SIZE'?413:400})):resolve()));
+  if(!req.file)return res.status(400).json({error:'Choose a JPG, PNG or WebP photo.'});
+  const previous=(await db.prepare('SELECT profile_photo FROM public.profiles WHERE user_id=?').get(user.id))?.profile_photo;
+  const stored=await uploadPrivateImage(PROFILE_PHOTO_BUCKET,{ownerId:user.id,recordId:'avatar',file:req.file,authorized:true});
+  try{await db.prepare('UPDATE public.profiles SET profile_photo=?,updated_at=now() WHERE user_id=?').run(stored.path,user.id);}
+  catch(error){try{await deletePrivateObject(PROFILE_PHOTO_BUCKET,stored.path,{authorized:true,ownerId:user.id});}catch{}throw error;}
+  if(previous&&previous!==stored.path){try{await deletePrivateObject(PROFILE_PHOTO_BUCKET,previous,{authorized:true,ownerId:user.id});}catch(error){logger.warn('profile_photo.cleanup_failed',{error});}}
+  res.status(201).json({user:await publicProfile(user.id),message:'Profile photo updated.'});
+});
+router.get('/profile/photo',async(req,res)=>{
+  const user=await currentUser(req);if(!user)return res.status(401).json({error:'Unauthenticated'});
+  const path=(await db.prepare('SELECT profile_photo FROM public.profiles WHERE user_id=?').get(user.id))?.profile_photo;
+  if(!path)return res.status(404).json({error:'No profile photo.'});
+  const {signedUrl}=await createPrivateSignedUrl(PROFILE_PHOTO_BUCKET,path,{authorized:true,ownerId:user.id,expiresIn:900});
+  res.redirect(302,signedUrl);
+});
+router.delete('/profile/photo',async(req,res)=>{
+  const user=await currentUser(req);if(!user)return res.status(401).json({error:'Unauthenticated'});
+  const path=(await db.prepare('SELECT profile_photo FROM public.profiles WHERE user_id=?').get(user.id))?.profile_photo;
+  await db.prepare('UPDATE public.profiles SET profile_photo=NULL,updated_at=now() WHERE user_id=?').run(user.id);
+  if(path){try{await deletePrivateObject(PROFILE_PHOTO_BUCKET,path,{authorized:true,ownerId:user.id});}catch(error){logger.warn('profile_photo.cleanup_failed',{error});}}
+  res.json({user:await publicProfile(user.id),message:'Profile photo removed.'});
 });
 router.post('/change-password',async(req,res)=>{
   const user=await currentUser(req);if(!user)return res.status(401).json({error:'Unauthenticated'});

@@ -8,6 +8,7 @@ export const PRIVATE_BUCKETS=Object.freeze({
   investor:'investor-documents',
   deliveryProof:'delivery-proof',
   marketRunReceipt:'market-run-receipts',
+  profilePhoto:'profile-photos',
 });
 export const PUBLIC_SITE_BUCKET='public-site-assets';
 const allowedDocuments=new Map([
