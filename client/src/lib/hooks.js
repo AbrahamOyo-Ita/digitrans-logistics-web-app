@@ -21,7 +21,7 @@ export function useApiData(path,enabled=true){
   // action never blanks the page while the list reloads.
   const firstLoad=loadedPath.current!==path;
   if(firstLoad){setLoading(true);setError('');}
-  api(path).then(d=>{if(live){setData(d);setError('');loadedPath.current=path;}}).catch(e=>{if(live&&firstLoad)setError(e.message);}).finally(()=>{if(live)setLoading(false);});
+  api(path,firstLoad?{}:{background:true}).then(d=>{if(live){setData(d);setError('');loadedPath.current=path;}}).catch(e=>{if(live&&firstLoad)setError(e.message);}).finally(()=>{if(live)setLoading(false);});
   return()=>{live=false;};
  },[path,enabled,tick]);
  useEffect(()=>{

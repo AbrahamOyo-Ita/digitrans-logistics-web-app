@@ -7,6 +7,8 @@ import { flushTransactionalEmailOutboxBestEffort } from '../email-outbox.js';
 import { notifyPermissionUsers } from '../support-notifications.js';
 import {logger} from '../logger.js';
 import {formatKobo,nairaToKobo} from '../../shared/money.js';
+import {paymentsAvailable,paystackRequest} from '../payments.js';
+import {ASSIGNMENT_RESPONSE_SECONDS,DELIVERY_CODE_MAX_ATTEMPTS,EARNING_CONSUMED_SQL,earningAvailable,expireStaleAssignments,deliveryCodeMatches,allocateCashOffsets,riderCashOutstanding} from '../rider-operations.js';
 
 const router=asyncRouter();
 const riderOnly=requireRole('rider');
@@ -48,20 +50,18 @@ async function riderVerification(riderId){
   };
 }
 async function riderBalances(riderId) {
-  const rows=await db.prepare(`SELECT e.id,e.rider_earnings,
-    COALESCE((SELECT SUM(si.amount) FROM rider_settlement_items si JOIN rider_settlements s ON s.id=si.settlement_id WHERE si.earnings_id=e.id AND s.status IN ('pending','approved','paid')),0) settled,
-    COALESCE((SELECT SUM(wi.amount) FROM rider_withdrawal_items wi JOIN withdrawal_requests w ON w.id=wi.withdrawal_id WHERE wi.earnings_id=e.id AND w.status IN ('requested','under_review','approved','processing','paid')),0) withdrawn
+  const rows=await db.prepare(`SELECT e.id,e.rider_earnings,${EARNING_CONSUMED_SQL}
     FROM rider_earnings e WHERE e.rider_id=? ORDER BY e.created_at,e.id`).all(riderId);
-  return rows.reduce((b,e)=>{const remaining=Math.max(0,e.rider_earnings-e.settled-e.withdrawn);b.available+=remaining;b.outstanding+=remaining+e.settled+e.withdrawn;return b;},{available:0,outstanding:0});
+  const balances=rows.reduce((b,e)=>{const remaining=earningAvailable(e);b.available+=remaining;b.outstanding+=remaining+Number(e.settled)+Number(e.withdrawn);return b;},{available:0,outstanding:0});
+  return {...balances,cashOwed:await riderCashOutstanding(riderId)};
 }
 async function availableEarnings(riderId, cutoff='9999-12-31') {
-  return (await db.prepare(`SELECT e.id,e.rider_earnings,
-    COALESCE((SELECT SUM(si.amount) FROM rider_settlement_items si JOIN rider_settlements s ON s.id=si.settlement_id WHERE si.earnings_id=e.id AND s.status IN ('pending','approved','paid')),0) settled,
-    COALESCE((SELECT SUM(wi.amount) FROM rider_withdrawal_items wi JOIN withdrawal_requests w ON w.id=wi.withdrawal_id WHERE wi.earnings_id=e.id AND w.status IN ('requested','under_review','approved','processing','paid')),0) withdrawn
-    FROM rider_earnings e WHERE e.rider_id=? AND e.created_at::date<=?::date ORDER BY e.created_at,e.id`).all(riderId,cutoff)).map(e=>({...e,available:Math.max(0,e.rider_earnings-e.settled-e.withdrawn)})).filter(e=>e.available>0);
+  return (await db.prepare(`SELECT e.id,e.rider_earnings,${EARNING_CONSUMED_SQL}
+    FROM rider_earnings e WHERE e.rider_id=? AND e.created_at::date<=?::date ORDER BY e.created_at,e.id`).all(riderId,cutoff)).map(e=>({...e,available:earningAvailable(e)})).filter(e=>e.available>0);
 }
 
 router.get('/rider/dashboard',requireAuth,riderOnly,async (req, res) => {
+  await expireStaleAssignments().catch(error=>logger.warn('dispatch.expiry_sweep_failed',{error}));
   const rider=await db.prepare('SELECT * FROM riders WHERE user_id=?').get(req.user.id);
   const profile=await db.prepare('SELECT full_name FROM profiles WHERE user_id=?').get(req.user.id);
   const active=(await db.prepare(`SELECT COUNT(*) n FROM delivery_assignments da JOIN deliveries d ON d.id=da.delivery_id WHERE da.rider_id=? AND da.status IN ('assigned','accepted') AND d.status NOT IN ('delivered','cancelled','delivery_failed','returned')`).get(req.user.id)).n;
@@ -69,15 +69,15 @@ router.get('/rider/dashboard',requireAuth,riderOnly,async (req, res) => {
   const earnings=(await db.prepare('SELECT COALESCE(SUM(rider_earnings),0) total FROM rider_earnings WHERE rider_id=?').get(req.user.id)).total;
   const balances=await riderBalances(req.user.id);
   const pending=(await db.prepare("SELECT COALESCE(SUM(amount),0) total FROM rider_settlement_items si JOIN rider_settlements s ON s.id=si.settlement_id WHERE si.rider_id=? AND s.status IN ('pending','approved')").get(req.user.id)).total;
-  const jobs=await db.prepare(`SELECT d.id,d.reference,d.pickup_address,d.dropoff_address,d.recipient_name,d.recipient_phone,d.package_category,d.package_desc,d.instructions,d.status,d.fee,d.timing,d.scheduled_at,da.status assignment_status,da.created_at assigned_at
+  const jobs=await db.prepare(`SELECT d.id,d.reference,d.pickup_address,d.dropoff_address,d.recipient_name,d.recipient_phone,d.package_category,d.package_desc,d.instructions,d.status,d.fee,d.timing,d.scheduled_at,d.payment_status,(d.pickup_proof_path IS NOT NULL) pickup_proof,(d.delivery_code IS NOT NULL) has_delivery_code,da.status assignment_status,da.created_at assigned_at
     FROM deliveries d JOIN delivery_assignments da ON da.delivery_id=d.id WHERE da.rider_id=? AND da.status IN ('assigned','accepted') AND d.status NOT IN ('delivered','cancelled','delivery_failed','returned') ORDER BY da.created_at DESC`).all(req.user.id);
   const version=await currentAgreement(),agreementText=(await db.prepare("SELECT value FROM system_settings WHERE key='current_rider_agreement_text'").get())?.value||'';
-  res.json({profile:{...profile,...rider,bank_name:undefined,bank_account_name:undefined,bank_account_number:undefined},verification:await riderVerification(req.user.id),stats:{active,completed,earnings,pending,availableBalance:balances.available,unsettled:balances.outstanding},jobs,currentAgreement:version,agreementText,agreementAccepted:!!version&&!!(await db.prepare('SELECT 1 FROM rider_agreements WHERE rider_id=? AND version=?').get(req.user.id,version))});
+  res.json({profile:{...profile,...rider,bank_name:undefined,bank_account_name:undefined,bank_account_number:undefined},verification:await riderVerification(req.user.id),stats:{active,completed,earnings,pending,availableBalance:balances.available,cashOwed:balances.cashOwed,assignmentResponseSeconds:ASSIGNMENT_RESPONSE_SECONDS,unsettled:balances.outstanding},jobs,currentAgreement:version,agreementText,agreementAccepted:!!version&&!!(await db.prepare('SELECT 1 FROM rider_agreements WHERE rider_id=? AND version=?').get(req.user.id,version))});
 });
 
 router.get('/rider/profile',requireAuth,riderOnly,async (req, res) => {
   const profile=await db.prepare('SELECT full_name,address,dob,emergency_contact FROM profiles WHERE user_id=?').get(req.user.id);
-  const rider=await db.prepare('SELECT vehicle_type,vehicle_reg,vehicle_desc,bank_name,bank_account_name,bank_account_number,availability,approval_status,rejection_reason FROM riders WHERE user_id=?').get(req.user.id);
+  const rider=await db.prepare('SELECT vehicle_type,vehicle_reg,vehicle_desc,bank_name,bank_code,bank_verified_at,bank_account_name,bank_account_number,availability,approval_status,rejection_reason FROM riders WHERE user_id=?').get(req.user.id);
   const guarantor=await db.prepare('SELECT full_name,phone,address,relationship FROM rider_guarantors WHERE rider_id=? ORDER BY created_at DESC LIMIT 1').get(req.user.id);
   res.json({profile,rider,guarantor,verification:await riderVerification(req.user.id)});
 });
@@ -87,14 +87,57 @@ router.patch('/rider/profile',requireAuth,riderOnly,async (req, res) => {
   if(fullName.length<2||phone.length<7)return res.status(400).json({error:'Enter your legal name and a valid phone number.'});
   const vehicleType=String(d.vehicleType||'').trim();
   if(!['bicycle','electric_bicycle','motorcycle','partner'].includes(vehicleType))return res.status(400).json({error:'Choose a supported vehicle type.'});
+  // When a bank code is supplied, the account name comes from the bank, never the form.
+  let bank=null;
+  if(d.bankCode&&paymentsAvailable()){
+    try{bank=await resolveBankAccount(d.bankCode,String(d.bankAccountNumber||'').trim());}
+    catch(error){return res.status(error.status||503).json({error:error.message});}
+    d.bankName=bank.bankName;d.bankAccountName=bank.accountName;
+  }
   const update=db.transaction(async () => {
     await db.prepare('UPDATE profiles SET full_name=?,address=?,dob=?,emergency_contact=?,updated_at=now() WHERE user_id=?').run(fullName,String(d.address||'').trim(),d.dob||null,String(d.emergencyContact||'').trim(),req.user.id);
     await db.prepare('UPDATE users SET phone=?,updated_at=now() WHERE id=?').run(phone,req.user.id);
     await db.prepare('UPDATE riders SET vehicle_type=?,vehicle_reg=?,vehicle_desc=?,bank_name=?,bank_account_name=?,bank_account_number=? WHERE user_id=?').run(vehicleType,String(d.vehicleReg||'').trim(),String(d.vehicleDescription||'').trim(),String(d.bankName||'').trim(),String(d.bankAccountName||'').trim(),String(d.bankAccountNumber||'').trim(),req.user.id);
+    const current=await db.prepare('SELECT bank_code,bank_account_number FROM riders WHERE user_id=?').get(req.user.id);
+    if(bank)await db.prepare('UPDATE riders SET bank_code=?,bank_verified_at=now() WHERE user_id=?').run(bank.bankCode,req.user.id);
+    else if(current&&current.bank_account_number!==String(d.bankAccountNumber||'').trim())await db.prepare('UPDATE riders SET bank_code=NULL,bank_verified_at=NULL WHERE user_id=?').run(req.user.id);
     if(d.guarantorName&&d.guarantorPhone)await db.prepare('INSERT INTO rider_guarantors (id,rider_id,full_name,phone,address,relationship) VALUES (?,?,?,?,?,?)').run(id(),req.user.id,String(d.guarantorName).trim(),String(d.guarantorPhone).trim(),String(d.guarantorAddress||'').trim(),String(d.guarantorRelationship||'').trim());
   });
   try{await update();}catch(e){return res.status(400).json({error:e.message.includes('UNIQUE')?'This phone number is already registered.':'Unable to save your rider profile.'});}
   res.json({message:'Rider profile saved. Your information is under review.'});
+});
+
+// PRD 8.1: payout accounts are checked with the bank through Paystack's account resolution.
+let bankCache={at:0,banks:[]};
+async function nigerianBanks(){
+  if(bankCache.banks.length&&Date.now()-bankCache.at<6*60*60*1000)return bankCache.banks;
+  const data=await paystackRequest('/bank?country=nigeria&perPage=100&use_cursor=false');
+  const banks=(Array.isArray(data)?data:[]).filter(b=>b?.active!==false&&b?.code&&b?.name).map(b=>({name:String(b.name),code:String(b.code)})).sort((a,b)=>a.name.localeCompare(b.name));
+  bankCache={at:Date.now(),banks};
+  return banks;
+}
+async function resolveBankAccount(bankCode,accountNumber){
+  if(!/^\d{10}$/.test(String(accountNumber||'')))throw Object.assign(new Error('Enter the 10-digit account number.'),{status:400});
+  const bank=(await nigerianBanks()).find(b=>b.code===String(bankCode||''));
+  if(!bank)throw Object.assign(new Error('Choose your bank from the list.'),{status:400});
+  try{
+    const data=await paystackRequest(`/bank/resolve?account_number=${encodeURIComponent(accountNumber)}&bank_code=${encodeURIComponent(bank.code)}`);
+    if(!data?.account_name)throw new Error('unresolved');
+    return {bankName:bank.name,bankCode:bank.code,accountName:String(data.account_name)};
+  }catch(error){
+    if(error?.providerStatus&&error.providerStatus<500)throw Object.assign(new Error('That account number could not be found at this bank. Check both and try again.'),{status:400});
+    throw Object.assign(new Error('Bank verification is temporarily unavailable. Try again shortly.'),{status:503});
+  }
+}
+router.get('/rider/banks',requireAuth,riderOnly,async (_req, res) => {
+  if(!paymentsAvailable())return res.json({banks:[],verificationAvailable:false});
+  try{res.json({banks:await nigerianBanks(),verificationAvailable:true});}
+  catch{res.json({banks:[],verificationAvailable:false});}
+});
+router.post('/rider/bank/verify',requireAuth,riderOnly,async (req, res) => {
+  if(!paymentsAvailable())return res.status(503).json({error:'Bank verification is not available right now.'});
+  try{res.json(await resolveBankAccount(req.body?.bankCode,String(req.body?.accountNumber||'').trim()));}
+  catch(error){res.status(error.status||503).json({error:error.message});}
 });
 
 router.post('/rider/agreement',requireAuth,riderOnly,async (req, res) => {
@@ -123,7 +166,8 @@ router.get('/rider/history',requireAuth,riderOnly,async (req, res) => {
     FROM deliveries d JOIN delivery_assignments da ON da.delivery_id=d.id LEFT JOIN rider_earnings e ON e.delivery_id=d.id WHERE da.rider_id=? ORDER BY d.created_at DESC LIMIT 100`).all(req.user.id);
   const settlements=await db.prepare('SELECT id,settlement_date,total_payable,status,payout_reference,created_at FROM rider_settlements WHERE id IN (SELECT settlement_id FROM rider_settlement_items WHERE rider_id=?) ORDER BY created_at DESC').all(req.user.id);
   const withdrawals=await db.prepare('SELECT id,amount,status,reference,created_at FROM withdrawal_requests WHERE rider_id=? ORDER BY created_at DESC').all(req.user.id);
-  res.json({deliveries,settlements,withdrawals,availableBalance:(await riderBalances(req.user.id)).available});
+  const balances=await riderBalances(req.user.id);
+  res.json({deliveries,settlements,withdrawals,availableBalance:balances.available,cashOwed:balances.cashOwed});
 });
 
 router.post('/rider/withdrawals',requireAuth,riderOnly,async (req, res) => {
@@ -155,16 +199,19 @@ router.post('/rider/jobs/:deliveryId/accept',requireAuth,riderOnly,async (req, r
   const rider=await db.prepare('SELECT * FROM riders WHERE user_id=?').get(req.user.id);
   if(rider?.approval_status!=='approved'||rider?.availability==='suspended')return res.status(403).json({error:'Your rider account is not eligible for assignments.'});
   if(!(await db.prepare('SELECT id FROM rider_agreements WHERE rider_id=? AND version=?').get(req.user.id,await currentAgreement())))return res.status(403).json({error:'Accept the current rider agreement before accepting jobs.'});
-  const a=await db.prepare(`SELECT da.*,d.status delivery_status,d.customer_id,d.vendor_id,d.reference FROM delivery_assignments da JOIN deliveries d ON d.id=da.delivery_id WHERE da.delivery_id=? AND da.rider_id=? AND da.status='assigned'`).get(req.params.deliveryId,req.user.id);
-  if(!a)return res.status(404).json({error:'This assignment is no longer available.'});
+  await expireStaleAssignments().catch(error=>logger.warn('dispatch.expiry_sweep_failed',{error}));
+  const a=await db.prepare(`SELECT da.*,d.status delivery_status,d.customer_id,d.vendor_id,d.reference,d.delivery_code FROM delivery_assignments da JOIN deliveries d ON d.id=da.delivery_id WHERE da.delivery_id=? AND da.rider_id=? AND da.status='assigned'`).get(req.params.deliveryId,req.user.id);
+  if(!a)return res.status(404).json({error:`This assignment is no longer available. Jobs must be accepted within ${ASSIGNMENT_RESPONSE_SECONDS} seconds.`});
   const update=db.transaction(async () => {
-    await db.prepare("UPDATE delivery_assignments SET status='accepted' WHERE id=?").run(a.id);
-    await db.prepare("UPDATE deliveries SET status='rider_accepted',updated_at=now() WHERE id=? AND status='assigned'").run(req.params.deliveryId);
+    const accepted=await db.prepare("UPDATE delivery_assignments SET status='accepted' WHERE id=? AND status='assigned' AND created_at >= now() - make_interval(secs => ?)").run(a.id,ASSIGNMENT_RESPONSE_SECONDS);
+    if(!accepted.changes)throw Object.assign(new Error(`This assignment expired. Jobs must be accepted within ${ASSIGNMENT_RESPONSE_SECONDS} seconds.`),{status:409});
+    const moved=await db.prepare("UPDATE deliveries SET status='rider_accepted',updated_at=now() WHERE id=? AND status='assigned'").run(req.params.deliveryId);
+    if(!moved.changes)throw Object.assign(new Error('This delivery changed. Refresh and try again.'),{status:409});
     await db.prepare('INSERT INTO delivery_status_history (id,delivery_id,prev_status,new_status,actor_id,actor_role,notes) VALUES (?,?,?,?,?,?,?)').run(id(),req.params.deliveryId,a.delivery_status,'rider_accepted',req.user.id,'rider','Rider accepted assignment');
   });
-  await update();
+  try{await update();}catch(error){if(error?.status)return res.status(error.status).json({error:error.message});throw error;}
   const notifyRecipientId=a.customer_id||a.vendor_id;
-  if(notifyRecipientId)await notify(notifyRecipientId,'Rider accepted your delivery',`A rider accepted delivery ${a.reference}.`,'delivery',req.params.deliveryId);
+  if(notifyRecipientId)await notify(notifyRecipientId,'Rider accepted your delivery',`A rider accepted delivery ${a.reference}.${a.delivery_code?` Your delivery code is ${a.delivery_code}: give it to the rider only when you receive the package.`:''}`,'delivery',req.params.deliveryId);
   await flushTransactionalEmailOutboxBestEffort();
   res.json({message:'Assignment accepted.',status:'rider_accepted'});
 });
@@ -187,17 +234,58 @@ router.post('/rider/jobs/:deliveryId/reject',requireAuth,riderOnly,async (req, r
   res.json({message:'Assignment declined. Operations has been notified.'});
 });
 
+// Proof of delivery by the customer's 4-digit delivery code (photo proof uses /proof-upload).
 router.post('/rider/jobs/:deliveryId/proof',requireAuth,riderOnly,async (req, res) => {
-  const authorized=await db.prepare(`SELECT 1 FROM delivery_assignments WHERE delivery_id=? AND rider_id=? AND status IN ('accepted','assigned')`).get(req.params.deliveryId,req.user.id);
+  const authorized=await db.prepare(`SELECT 1 FROM delivery_assignments WHERE delivery_id=? AND rider_id=? AND status='accepted'`).get(req.params.deliveryId,req.user.id);
   if(!authorized)return res.status(404).json({error:'Delivery not found.'});
-  const delivery=await db.prepare('SELECT status FROM deliveries WHERE id=?').get(req.params.deliveryId);
+  const delivery=await db.prepare('SELECT id,status,delivery_code,delivery_code_attempts FROM deliveries WHERE id=?').get(req.params.deliveryId);
   if(!delivery||!['arrived_at_destination','in_transit','out_for_delivery'].includes(delivery.status))return res.status(409).json({error:'Proof can only be recorded near the destination.'});
-  // A free-form storage path from JSON is not valid proof and could point at an
-  // object the rider did not upload. Proof must pass the authenticated image
-  // upload route, which validates the file signature and writes an owner-scoped
-  // private Storage path.
-  return res.status(400).json({error:'Upload a recipient photo to complete proof of delivery.'});
+  if(!delivery.delivery_code)return res.status(409).json({error:'This delivery has no code. Take a photo of the recipient with the package instead.'});
+  if(Number(delivery.delivery_code_attempts)>=DELIVERY_CODE_MAX_ATTEMPTS)return res.status(423).json({error:'Too many wrong codes. Take a photo of the recipient with the package instead.'});
+  const recipient=String(req.body?.recipientName||'').trim();
+  if(recipient.length<2)return res.status(400).json({error:'Enter the recipient name.'});
+  if(!/^\d{4}$/.test(String(req.body?.code||'').trim()))return res.status(400).json({error:'Enter the 4-digit delivery code from the customer.'});
+  if(!deliveryCodeMatches(delivery.delivery_code,req.body.code)){
+    const left=DELIVERY_CODE_MAX_ATTEMPTS-Number(delivery.delivery_code_attempts)-1;
+    await db.prepare('UPDATE deliveries SET delivery_code_attempts=delivery_code_attempts+1 WHERE id=?').run(delivery.id);
+    return res.status(400).json({error:left>0?`That code is not correct. ${left} attempt${left===1?'':'s'} left.`:'Too many wrong codes. Take a photo of the recipient with the package instead.'});
+  }
+  const existing=await db.prepare('SELECT id FROM delivery_proof WHERE delivery_id=?').get(delivery.id);
+  if(existing)await db.prepare("UPDATE delivery_proof SET recipient_name=?,method='otp',notes=?,lat=?,lng=? WHERE id=?").run(recipient,String(req.body?.notes||'').slice(0,500),req.body?.lat??null,req.body?.lng??null,existing.id);
+  else await db.prepare("INSERT INTO delivery_proof (id,delivery_id,recipient_name,method,notes,lat,lng) VALUES (?,?,?,'otp',?,?,?)").run(id(),delivery.id,recipient,String(req.body?.notes||'').slice(0,500),req.body?.lat??null,req.body?.lng??null);
+  res.status(201).json({message:'Delivery code confirmed.'});
 });
+
+// PRD 15.2: the rider records the fare collected in cash; it is debited against their earnings.
+router.post('/rider/jobs/:deliveryId/cash-collected',requireAuth,riderOnly,async (req, res) => {
+  const d=await db.prepare(`SELECT d.* FROM deliveries d JOIN delivery_assignments da ON da.delivery_id=d.id WHERE d.id=? AND da.rider_id=? AND da.status IN ('accepted','completed')`).get(req.params.deliveryId,req.user.id);
+  if(!d)return res.status(404).json({error:'Delivery not found.'});
+  try{
+    const result=await recordCashCollection(d,{riderId:req.user.id,actor:req.user,ip:req.ip});
+    res.status(201).json(result);
+  }catch(error){if(error?.status)return res.status(error.status).json({error:error.message});throw error;}
+});
+
+export async function recordCashCollection(d,{riderId,actor,ip}){
+  if(!['arrived_at_destination','delivered'].includes(d.status))throw Object.assign(new Error('Record cash when you hand over the package.'),{status:409});
+  if(d.payment_status==='successful')throw Object.assign(new Error('This delivery is already paid.'),{status:409});
+  if(['initiated','under_review'].includes(d.payment_status))throw Object.assign(new Error('An online payment for this delivery is being processed. Do not collect cash.'),{status:409});
+  const amount=Number(d.fee);
+  if(!Number.isSafeInteger(amount)||amount<=0)throw Object.assign(new Error('This delivery has no fare to collect.'),{status:409});
+  const cashId=id(),reference=ref('CASH');
+  await db.transaction(async()=>{
+    const paid=await db.prepare("UPDATE deliveries SET payment_status='successful',payment_method='cash',updated_at=now() WHERE id=? AND COALESCE(payment_status,'pending') NOT IN ('successful','initiated','under_review')").run(d.id);
+    if(!paid.changes)throw Object.assign(new Error('This delivery is already paid.'),{status:409});
+    await db.prepare('INSERT INTO rider_cash_collections (id,reference,rider_id,delivery_id,amount,recorded_by) VALUES (?,?,?,?,?,?)').run(cashId,reference,riderId,d.id,amount,actor.id);
+    await db.prepare('INSERT INTO financial_ledger (id,reference,type,amount,related_id,related_type,description) VALUES (?,?,?,?,?,?,?)').run(id(),`LED-${reference}`,'cash_collected_by_rider',amount,d.id,'delivery',`Cash fare for ${d.reference} held by rider`);
+    await allocateCashOffsets(riderId);
+  })();
+  await audit(actor,'delivery.cash_collected','delivery',d.id,{paymentStatus:d.payment_status||'pending'},{paymentStatus:'successful',paymentMethod:'cash',amount,reference},null,ip);
+  const owed=await riderCashOutstanding(riderId);
+  await notify(riderId,'Cash fare recorded',`${formatKobo(amount)} for ${d.reference} was debited against your earnings.${owed?` Remit ${formatKobo(owed)} at the office.`:''}`,'finance',d.id);
+  if(owed)await notifyPermissionUsers('finance.manage','Rider cash to remit',`A rider holds ${formatKobo(owed)} in cash fares (latest ${d.reference}).`,'finance',d.id);
+  return {reference,amount,cashOwed:owed,message:owed?`Cash recorded. Remit ${formatKobo(owed)} at the office.`:'Cash recorded and debited against your earnings.'};
+}
 
 const nextStatuses={
   rider_accepted:['rider_en_route_to_pickup'],
@@ -218,9 +306,11 @@ router.post('/rider/jobs/:deliveryId/status',requireAuth,riderOnly,async (req, r
   const failed=next==='delivery_failed';
   if(failed){if(notes.length<4)return res.status(400).json({error:'Add a reason for the failed delivery.'});}
   else if(!(nextStatuses[d.status]||[]).includes(next))return res.status(409).json({error:`Cannot move a delivery from ${d.status.replaceAll('_',' ')} to ${next.replaceAll('_',' ')}.`});
+  if(next==='package_collected'&&!d.pickup_proof_path)return res.status(409).json({error:'Upload a photo of the package at pickup before marking it collected.'});
   if(next==='delivered'&&!(await db.prepare('SELECT id FROM delivery_proof WHERE delivery_id=?').get(d.id)))return res.status(409).json({error:'Submit proof of delivery before completing the delivery.'});
   const statusUpdate=db.transaction(async () => {
-    await db.prepare("UPDATE deliveries SET status=?,updated_at=now() WHERE id=?").run(next,d.id);
+    const moved=await db.prepare("UPDATE deliveries SET status=?,updated_at=now() WHERE id=? AND status=?").run(next,d.id,d.status);
+    if(!moved.changes)throw Object.assign(new Error('This delivery was just updated. Refresh and try again.'),{status:409});
     await db.prepare('INSERT INTO delivery_status_history (id,delivery_id,prev_status,new_status,actor_id,actor_role,lat,lng,notes) VALUES (?,?,?,?,?,?,?,?,?)').run(id(),d.id,d.status,next,req.user.id,'rider',req.body?.lat??null,req.body?.lng??null,notes||null);
     if(next==='delivery_failed'){
       await db.prepare("UPDATE delivery_assignments SET status='rejected',reason=? WHERE id=?").run(notes,d.assignment_id);
@@ -236,10 +326,11 @@ router.post('/rider/jobs/:deliveryId/status',requireAuth,riderOnly,async (req, r
         VALUES (?,?,?,?,?,?,?,?)`).run(id(),req.user.id,d.id,d.fee,p.rider_commission_pct,earnings.riderEarnings,earnings.digitransShare,earningRef);
       await db.prepare('INSERT INTO financial_ledger (id,reference,type,amount,related_id,related_type,description) VALUES (?,?,?,?,?,?,?)').run(id(),`LED-${earningRef}`,'rider_earning',earnings.riderEarnings,d.id,'delivery',`Rider share for ${d.reference}`);
       await db.prepare('INSERT INTO financial_ledger (id,reference,type,amount,related_id,related_type,description) VALUES (?,?,?,?,?,?,?)').run(id(),`LED-${earningRef}-D`,'digitrans_share',earnings.digitransShare,d.id,'delivery',`DigiTrans share for ${d.reference}`);
+      await allocateCashOffsets(req.user.id);
     }
     if(idempotencyKey)await db.prepare('INSERT INTO public.rider_mutation_receipts (rider_id,idempotency_key,delivery_id,mutation_type,result_status) VALUES (?,?,?,?,?)').run(req.user.id,idempotencyKey,d.id,'delivery_status',next);
   });
-  try{await statusUpdate();}catch(error){logger.error('delivery.status_update_failed',{requestId:req.requestId,deliveryId:d.id,error});return res.status(409).json({error:'Unable to record the update. Refresh and try again.'});}
+  try{await statusUpdate();}catch(error){if(error?.status===409)return res.status(409).json({error:error.message});logger.error('delivery.status_update_failed',{requestId:req.requestId,deliveryId:d.id,error});return res.status(409).json({error:'Unable to record the update. Refresh and try again.'});}
   const notifyRecipientId=d.customer_id||d.vendor_id;
   if(notifyRecipientId)await notify(notifyRecipientId,next==='delivered'?'Delivery completed':'Delivery update',`Delivery ${d.reference}: ${next.replaceAll('_',' ')}.`,'delivery',d.id);
   await audit(req.user,'delivery.status_changed','delivery',d.id,{status:d.status},{status:next},notes,req.ip);

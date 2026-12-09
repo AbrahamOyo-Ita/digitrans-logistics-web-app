@@ -23,8 +23,15 @@ import { ADMIN_ROLE_IDS, ADMIN_ROLE_LABELS } from "../../shared/roles.js";
 import {
   MARKET_RUN_ESTIMATE_STATUSES,
   MARKET_RUN_REQUIRES_PAYMENT,
+  MARKET_RUN_EXPENSE_STATUSES,
   canMoveMarketRun,
 } from "../../shared/market-run-flow.js";
+import { reconcileAndLockMarketRun } from "../market-runs.js";
+import {
+  ASSIGNMENT_RESPONSE_SECONDS,
+  expireStaleAssignments,
+} from "../rider-operations.js";
+import { recordCashCollection } from "./rider.js";
 import { missingPermissionDependencies } from "../../shared/permissions.js";
 import { workspacePath } from "../../shared/workspace-links.js";
 import {
@@ -231,6 +238,9 @@ router.get(
     "support.manage",
   ),
   async (req, res) => {
+    await expireStaleAssignments().catch((error) =>
+      logger.warn("dispatch.expiry_sweep_failed", { error }),
+    );
     const [
       canDeliveries,
       canRiders,
@@ -1222,7 +1232,7 @@ router.post(
     await notify(
       riderId,
       "New delivery assignment",
-      `You have been assigned delivery ${delivery.reference}.`,
+      `You have been assigned delivery ${delivery.reference}. Accept or decline within ${ASSIGNMENT_RESPONSE_SECONDS / 60} minutes.`,
       "assignment",
       delivery.id,
     );
@@ -1247,6 +1257,41 @@ router.post(
     );
     await flushTransactionalEmailOutboxBestEffort();
     res.status(201).json({ assignmentId, assignmentRef, status: "assigned" });
+  },
+);
+
+// PRD 15.2: a dispatcher records cash the assigned rider collected (e.g. manual bookings).
+router.post(
+  "/ops/deliveries/:id/cash-collected",
+  requireAuth,
+  requirePermission("deliveries.update"),
+  async (req, res) => {
+    const d = await db
+      .prepare("SELECT * FROM deliveries WHERE id=? OR reference=?")
+      .get(req.params.id, req.params.id);
+    if (!d) return res.status(404).json({ error: "Delivery not found." });
+    const assignment = await db
+      .prepare(
+        "SELECT rider_id FROM delivery_assignments WHERE delivery_id=? AND status IN ('accepted','completed') ORDER BY created_at DESC LIMIT 1",
+      )
+      .get(d.id);
+    if (!assignment)
+      return res
+        .status(409)
+        .json({ error: "Only a delivery with an assigned rider can record cash." });
+    try {
+      res.status(201).json(
+        await recordCashCollection(d, {
+          riderId: assignment.rider_id,
+          actor: req.user,
+          ip: req.ip,
+        }),
+      );
+    } catch (error) {
+      if (error?.status)
+        return res.status(error.status).json({ error: error.message });
+      throw error;
+    }
   },
 );
 
@@ -1956,21 +2001,22 @@ router.post(
       return res
         .status(400)
         .json({ error: "Enter an expense description and valid amount." });
+    // Expenses belong to an active, paid shopping trip and never reopen a locked total.
+    if (!MARKET_RUN_EXPENSE_STATUSES.includes(m.status) || m.actual_locked_at)
+      return res.status(409).json({
+        error:
+          "Expenses can be recorded only while shopping is in progress or under review.",
+      });
     const expenseId = id();
+    // Receipt images are attached through the authenticated upload route, never a client path.
     await db
       .prepare(
-        "INSERT INTO market_run_expenses (id,market_run_id,item_name,amount,receipt_path,status) VALUES (?,?,?,?,?,'pending')",
+        "INSERT INTO market_run_expenses (id,market_run_id,item_name,amount,receipt_path,status) VALUES (?,?,?,?,NULL,'pending')",
       )
-      .run(
-        expenseId,
-        m.id,
-        item.slice(0, 120),
-        amount,
-        req.body?.receiptPath || null,
-      );
+      .run(expenseId, m.id, item.slice(0, 120), amount);
     await db
       .prepare(
-        "UPDATE market_runs SET status='awaiting_expense_review',updated_at=now() WHERE id=?",
+        "UPDATE market_runs SET status='awaiting_expense_review',updated_at=now() WHERE id=? AND status='shopping_in_progress'",
       )
       .run(m.id);
     await audit(
@@ -2054,6 +2100,7 @@ router.post(
       "agent_assigned",
       "shopping_in_progress",
       "awaiting_expense_review",
+      "awaiting_overage_approval",
       "expense_approved",
       "awaiting_delivery_assignment",
       "assigned_to_rider",
@@ -2088,6 +2135,26 @@ router.post(
       return res
         .status(400)
         .json({ error: "Add a reason for cancellation or rejection." });
+    if (next === "expense_approved") {
+      // Locks the actual shopping total, or asks the customer to approve an overage above 5%.
+      try {
+        const outcome = await reconcileAndLockMarketRun(m, {
+          actor: req.user,
+          ip: req.ip,
+        });
+        await flushTransactionalEmailOutboxBestEffort();
+        return res.status(outcome.locked ? 200 : 202).json({
+          ...outcome,
+          message: outcome.locked
+            ? "Actual shopping total locked."
+            : "Spend is more than 5% above the paid estimate. The customer has been asked to approve it.",
+        });
+      } catch (error) {
+        if (error?.status)
+          return res.status(error.status).json({ error: error.message });
+        throw error;
+      }
+    }
     if (next === "delivered" && !req.body?.deliveryReference)
       return res
         .status(400)

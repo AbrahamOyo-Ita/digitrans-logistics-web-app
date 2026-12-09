@@ -53,17 +53,31 @@ router.post('/rider/jobs/:deliveryId/proof-upload',requireAuth,requireRole('ride
   const existing=await db.prepare('SELECT id,photo_path FROM public.delivery_proof WHERE delivery_id=?').get(req.params.deliveryId);
   const proofId=existing?.id||id(),stored=await uploadPrivateImage(PRIVATE_BUCKETS.deliveryProof,{ownerId:req.user.id,recordId:req.params.deliveryId,file:req.file,authorized:true});
   try{
-    if(existing)await db.prepare('UPDATE public.delivery_proof SET recipient_name=?,photo_path=?,notes=? WHERE id=?').run(recipient,stored.path,String(req.body?.notes||'').slice(0,500),existing.id);
-    else await db.prepare('INSERT INTO public.delivery_proof (id,delivery_id,recipient_name,photo_path,notes) VALUES (?,?,?,?,?)').run(proofId,req.params.deliveryId,recipient,stored.path,String(req.body?.notes||'').slice(0,500));
+    if(existing)await db.prepare("UPDATE public.delivery_proof SET recipient_name=?,photo_path=?,method='photo',notes=? WHERE id=?").run(recipient,stored.path,String(req.body?.notes||'').slice(0,500),existing.id);
+    else await db.prepare("INSERT INTO public.delivery_proof (id,delivery_id,recipient_name,photo_path,method,notes) VALUES (?,?,?,?,'photo',?)").run(proofId,req.params.deliveryId,recipient,stored.path,String(req.body?.notes||'').slice(0,500));
   }catch(error){await removeIfPresent(PRIVATE_BUCKETS.deliveryProof,stored.path,req.user.id);throw error;}
   if(existing?.photo_path)await removeIfPresent(PRIVATE_BUCKETS.deliveryProof,existing.photo_path,req.user.id);
   res.status(201).json({message:'Photo proof saved securely.'});
 });
 
+// PRD 9.2 step 3: a photo of the package at pickup is required before "Package collected".
+router.post('/rider/jobs/:deliveryId/pickup-proof',requireAuth,requireRole('rider'),uploadMiddleware(imageUpload),async(req,res)=>{
+  const assigned=await db.prepare(`SELECT d.status,d.pickup_proof_path FROM public.deliveries d JOIN public.delivery_assignments da ON da.delivery_id=d.id WHERE d.id=? AND da.rider_id=? AND da.status='accepted'`).get(req.params.deliveryId,req.user.id);
+  if(!assigned)return res.status(404).json({error:'Delivery not found.'});
+  if(assigned.status!=='arrived_at_pickup')return res.status(409).json({error:'Take the pickup photo when you have arrived at pickup.'});
+  if(!req.file)return res.status(400).json({error:'Choose a photo of the package.'});
+  const stored=await uploadPrivateImage(PRIVATE_BUCKETS.deliveryProof,{ownerId:req.user.id,recordId:`${req.params.deliveryId}-pickup`,file:req.file,authorized:true});
+  try{await db.prepare("UPDATE public.deliveries SET pickup_proof_path=?,pickup_proof_at=now(),updated_at=now() WHERE id=? AND status='arrived_at_pickup'").run(stored.path,req.params.deliveryId);}
+  catch(error){await removeIfPresent(PRIVATE_BUCKETS.deliveryProof,stored.path,req.user.id);throw error;}
+  if(assigned.pickup_proof_path)await removeIfPresent(PRIVATE_BUCKETS.deliveryProof,assigned.pickup_proof_path,req.user.id);
+  res.status(201).json({message:'Pickup photo saved securely.'});
+});
+
 router.post('/ops/market-runs/:runId/expenses/:expenseId/receipt',requireAuth,requirePermission('market_runs.manage'),uploadMiddleware(imageUpload),async(req,res)=>{
   if(!req.file)return res.status(400).json({error:'Choose a receipt image.'});
-  const expense=await db.prepare('SELECT id,receipt_path FROM public.market_run_expenses WHERE id=? AND market_run_id=?').get(req.params.expenseId,req.params.runId);
+  const expense=await db.prepare('SELECT id,receipt_path,status FROM public.market_run_expenses WHERE id=? AND market_run_id=?').get(req.params.expenseId,req.params.runId);
   if(!expense)return res.status(404).json({error:'Expense not found.'});
+  if(expense.status!=='pending')return res.status(409).json({error:'Receipts of reviewed expenses are locked.'});
   const stored=await uploadPrivateImage(PRIVATE_BUCKETS.marketRunReceipt,{ownerId:req.user.id,recordId:expense.id,file:req.file,authorized:true});
   try{await db.prepare('UPDATE public.market_run_expenses SET receipt_path=? WHERE id=?').run(stored.path,expense.id);}
   catch(error){await removeIfPresent(PRIVATE_BUCKETS.marketRunReceipt,stored.path,req.user.id);throw error;}

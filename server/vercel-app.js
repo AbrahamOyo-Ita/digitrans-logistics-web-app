@@ -2,6 +2,7 @@ import {logger} from './logger.js';
 import {createRequestLoggingMiddleware} from './request-logging.js';
 import {getAllowedOrigins,validateRuntimeConfig} from './config.js';
 import {refreshExpiredSession} from './auth.js';
+import {enforceSessionLimits} from './session-limits.js';
 import {assertApplicationReady} from './readiness.js';
 import {createApp,bodyParser,corsMiddleware,securityHeaders} from './native-http.js';
 import {distributedRateLimit} from './distributed-rate-limit.js';
@@ -46,6 +47,7 @@ app.use(async(_req,_res,next)=>{
   }
 });
 
+app.use('/api',enforceSessionLimits());
 app.use('/api',refreshExpiredSession);
 app.use('/api',(req,res,next)=>{res.setHeader('Cache-Control','no-store');next();});
 const authLimit=distributedRateLimit({name:"auth",windowMs:15*60*1000,limit:5,keyGenerator:req=>`${req.ip}:${String(req.body?.identifier||req.body?.email||'').trim().toLowerCase()}`,message:{error:'Too many authentication attempts. Please wait 15 minutes and try again.'}});
@@ -69,6 +71,9 @@ app.use("/api/auth/change-password",passwordChangeLimit);
 app.use("/api/auth/mfa",mfaLimit);
 app.use("/api/auth/profile/photo",(req,res,next)=>req.method==="POST"?uploadLimit(req,res,next):next());
 app.use("/api/pricing/quote",quoteLimit);
+const bankVerifyLimit=distributedRateLimit({name:"bank-verify",windowMs:15*60*1000,limit:10,message:{error:"Too many bank checks. Please wait 15 minutes and try again."}});
+app.use("/api/rider/bank/verify",bankVerifyLimit);
+app.use("/api/rider/profile",(req,res,next)=>req.method==="PATCH"?bankVerifyLimit(req,res,next):next());
 app.use('/api/public/contact',publicContactLimit);
 app.use(['/api/track','/api/waybills/track'],publicTrackingLimit);
 app.use('/api/payments/initiate',paymentStartLimit);

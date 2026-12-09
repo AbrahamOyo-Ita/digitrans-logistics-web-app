@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import {startSessionMeta,clearSessionMeta} from '../session-limits.js';
 import {asyncRouter} from '../async-router.js';
 import {z} from 'zod';
 import db from '../db.js';
@@ -36,14 +37,16 @@ const adminInviteSchema=z.object({
   password:z.string().min(12).max(128).regex(/[A-Z]/).regex(/[a-z]/).regex(/[0-9]/).regex(/[^A-Za-z0-9]/),confirmPassword:z.string(),
 }).refine(d=>d.password===d.confirmPassword,{path:['confirmPassword'],message:'Passwords do not match'});
 
-function setSession(res,session){
+function setSession(res,session,{keepSessionClock=false}={}){
   const cookie={...sessionCookieOptions};
+  if(!keepSessionClock)startSessionMeta(res);
   res.cookie('session',session.token,{...cookie,path:'/',expires:new Date(session.expires)});
   if(session.refreshToken)res.cookie('session_refresh',session.refreshToken,{...cookie,path:'/api',maxAge:30*24*60*60*1000});
 }
 function clearSession(res){
   res.clearCookie('session',{...sessionCookieOptions,path:'/'});
   res.clearCookie('session_refresh',{...sessionCookieOptions,path:'/api'});
+  clearSessionMeta(res);
 }
 function publicProfileSql(){
   return `SELECT u.id,u.email,u.phone,u.role,u.status,u.created_at,p.full_name,p.address,p.dob,p.profile_photo,
@@ -375,7 +378,7 @@ router.post('/mfa/verify',async(req,res)=>{
     throw error;
   }
   const s=result.session;
-  setSession(res,{token:s.access_token,refreshToken:s.refresh_token,expires:s.expires_at?new Date(s.expires_at*1000).toISOString():new Date(Date.now()+Number(s.expires_in||3600)*1000).toISOString()});
+  setSession(res,{token:s.access_token,refreshToken:s.refresh_token,expires:s.expires_at?new Date(s.expires_at*1000).toISOString():new Date(Date.now()+Number(s.expires_in||3600)*1000).toISOString()},{keepSessionClock:true});
   await audit({...user,requestId:req.requestId},result.enrolled?'auth.mfa_enrolled':'auth.mfa_verified','user',user.id,null,{mfa:'verified'},null,req.ip);
   res.json({user:{...await publicProfile(user.id),mfa:'verified'},enrolled:result.enrolled});
 });

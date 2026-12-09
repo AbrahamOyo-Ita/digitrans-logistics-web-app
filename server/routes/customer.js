@@ -7,6 +7,9 @@ import { parseDateRange, parsePagination, parseSearchQuery } from '../query-filt
 import { flushTransactionalEmailOutboxBestEffort } from '../email-outbox.js';
 import { notifyPermissionUsers } from '../support-notifications.js';
 import {formatKobo,nairaToKobo} from '../../shared/money.js';
+import {reconcileAndLockMarketRun} from '../market-runs.js';
+import {generateDeliveryCode,expireStaleAssignments} from '../rider-operations.js';
+import {logger} from '../logger.js';
 
 const router=asyncRouter();
 const ref = prefix => `${prefix}-${new Date().toISOString().slice(0,10).replaceAll('-','')}-${crypto.randomBytes(8).toString('hex').toUpperCase()}`;
@@ -49,11 +52,11 @@ export async function createDelivery({ userId, role, body, actor, channel='app',
   const vendorId = role === 'vendor' ? userId : null;
   const customerId=role==='vendor'||canManuallyBook?null:userId;
   const create = db.transaction(async () => {
-    await db.prepare(`INSERT INTO deliveries (id,reference,customer_id,vendor_id,manual_customer_name,manual_customer_phone,pickup_address,dropoff_address,pickup_lat,pickup_lng,dropoff_lat,dropoff_lng,recipient_name,recipient_phone,package_category,package_desc,declared_value,delivery_method,timing,scheduled_at,instructions,status,fee,pricing_version_id,distance_km,fee_breakdown,channel,created_by)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+    await db.prepare(`INSERT INTO deliveries (id,reference,customer_id,vendor_id,manual_customer_name,manual_customer_phone,pickup_address,dropoff_address,pickup_lat,pickup_lng,dropoff_lat,dropoff_lng,recipient_name,recipient_phone,package_category,package_desc,declared_value,delivery_method,timing,scheduled_at,instructions,status,fee,pricing_version_id,distance_km,fee_breakdown,channel,created_by,delivery_code)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
       id,reference,customerId,vendorId,manualName,manualPhone,pickup,dropoff,body.pickupLat ?? null,body.pickupLng ?? null,body.dropoffLat ?? null,body.dropoffLng ?? null,
       recipientName,recipientPhone,category,description,recipientValue,body.deliveryMethod || 'bicycle',timing,scheduledAt,body.instructions || null,
-      timing === 'scheduled' ? 'pending_confirmation' : 'awaiting_assignment',price.fee,price.pricing.id,price.distanceKm,JSON.stringify(price.breakdown),channel,actor?.id || userId
+      timing === 'scheduled' ? 'pending_confirmation' : 'awaiting_assignment',price.fee,price.pricing.id,price.distanceKm,JSON.stringify(price.breakdown),channel,actor?.id || userId,generateDeliveryCode()
     );
     await db.prepare('INSERT INTO delivery_status_history (id,delivery_id,prev_status,new_status,actor_id,actor_role,notes) VALUES (?,?,?,?,?,?,?)')
       .run(crypto.randomUUID(),id,null,timing === 'scheduled' ? 'pending_confirmation' : 'awaiting_assignment',actor?.id || userId,actor?.role || role,'Booking created');
@@ -87,6 +90,7 @@ router.post('/pricing/quote', async (req, res) => {
 
 router.get('/deliveries', requireAuth, async (req, res) => {
   const {user} = req;
+  if(ADMIN_ROLES.includes(user.role))await expireStaleAssignments().catch(error=>logger.warn('dispatch.expiry_sweep_failed',{error}));
   const {page,limit,offset}=parsePagination(req.query,{defaultLimit:20,maxLimit:100});
   const status=req.query.status ? String(req.query.status).trim() : null;
   const search=parseSearchQuery(req.query.search);
@@ -174,9 +178,13 @@ router.get('/deliveries/:id', requireAuth, async (req, res) => {
   const isAssigned=req.user.role==='rider' && !!(await db.prepare(`SELECT 1 FROM delivery_assignments WHERE delivery_id=? AND rider_id=? AND status IN ('assigned','accepted')`).get(d.id,req.user.id));
   if (!privileged && !isAssigned && d.customer_id!==req.user.id && d.vendor_id!==req.user.id) return res.status(404).json({error:'Delivery not found.'});
   const timeline=await db.prepare(`SELECT new_status,actor_role,lat,lng,created_at FROM delivery_status_history WHERE delivery_id=? ORDER BY created_at ASC`).all(d.id);
-  const proof=await db.prepare('SELECT id,recipient_name,notes,created_at FROM delivery_proof WHERE delivery_id=?').get(d.id);
-  const {fee_breakdown,...safe}=d;
-  res.json({delivery:{...safe,fee_breakdown:JSON.parse(fee_breakdown||'{}'),timeline,proof:proof ? {id:proof.id,recipient_name:proof.recipient_name,notes:proof.notes,created_at:proof.created_at} : null}});
+  const proof=await db.prepare('SELECT id,recipient_name,notes,method,created_at FROM delivery_proof WHERE delivery_id=?').get(d.id);
+  const rider=await db.prepare(`SELECT p.full_name,u.phone,r.vehicle_type FROM delivery_assignments da JOIN profiles p ON p.user_id=da.rider_id JOIN users u ON u.id=da.rider_id LEFT JOIN riders r ON r.user_id=da.rider_id
+    WHERE da.delivery_id=? AND da.status IN ('accepted','completed') ORDER BY da.created_at DESC LIMIT 1`).get(d.id);
+  // The rider must never see the code they are meant to collect from the customer.
+  const {fee_breakdown,delivery_code,delivery_code_attempts,pickup_proof_path,...safe}=d;
+  const showCode=req.user.role!=='rider'&&!['delivered','cancelled','delivery_failed','returned'].includes(d.status);
+  res.json({delivery:{...safe,fee_breakdown:JSON.parse(fee_breakdown||'{}'),timeline,delivery_code:showCode?delivery_code:null,pickup_proof:Boolean(pickup_proof_path),rider:rider||null,proof:proof ? {id:proof.id,recipient_name:proof.recipient_name,notes:proof.notes,method:proof.method||'photo',created_at:proof.created_at} : null}});
 });
 
 router.post('/deliveries/:id/cancel', requireAuth, async (req, res) => {
@@ -236,8 +244,8 @@ router.post('/market-runs', requireAuth, requireRole('customer','student'), asyn
 
 router.get('/market-runs', requireAuth, async (req, res) => {
   const isOps=await userHasPermission(req.user,'market_runs.manage');
-  const rows=isOps?await db.prepare(`SELECT m.*,COALESCE((SELECT p.status FROM payments p WHERE p.market_run_id=m.id ORDER BY p.created_at DESC LIMIT 1),'pending') payment_status,COALESCE((SELECT json_agg(json_build_object('name',i.item_name,'quantity',i.quantity,'unit',i.unit,'brand',i.brand,'description',i.description) ORDER BY i.id) FROM market_run_items i WHERE i.market_run_id=m.id),'[]'::json) items FROM market_runs m ORDER BY m.created_at DESC LIMIT 100`).all():await db.prepare(`SELECT m.*,COALESCE((SELECT p.status FROM payments p WHERE p.market_run_id=m.id ORDER BY p.created_at DESC LIMIT 1),'pending') payment_status,COALESCE((SELECT json_agg(json_build_object('name',i.item_name,'quantity',i.quantity,'unit',i.unit,'brand',i.brand,'description',i.description) ORDER BY i.id) FROM market_run_items i WHERE i.market_run_id=m.id),'[]'::json) items FROM market_runs m WHERE m.customer_id=? ORDER BY m.created_at DESC`).all(req.user.id);
-  const result=rows.map(row=>({...row,items:typeof row.items==='string'?JSON.parse(row.items):row.items||[]}));
+  const rows=isOps?await db.prepare(`SELECT m.*,COALESCE((SELECT p.status FROM payments p WHERE p.market_run_id=m.id ORDER BY p.created_at DESC LIMIT 1),'pending') payment_status,COALESCE((SELECT json_agg(json_build_object('name',i.item_name,'quantity',i.quantity,'unit',i.unit,'brand',i.brand,'description',i.description) ORDER BY i.id) FROM market_run_items i WHERE i.market_run_id=m.id),'[]'::json) items FROM market_runs m ORDER BY m.created_at DESC LIMIT 100`).all():await db.prepare(`SELECT m.*,COALESCE((SELECT p.status FROM payments p WHERE p.market_run_id=m.id ORDER BY p.created_at DESC LIMIT 1),'pending') payment_status,COALESCE((SELECT json_agg(json_build_object('name',i.item_name,'quantity',i.quantity,'unit',i.unit,'brand',i.brand,'description',i.description) ORDER BY i.id) FROM market_run_items i WHERE i.market_run_id=m.id),'[]'::json) items,COALESCE((SELECT json_agg(json_build_object('id',e.id,'item_name',e.item_name,'amount',e.amount,'has_receipt',e.receipt_path IS NOT NULL,'status',e.status,'created_at',e.created_at) ORDER BY e.created_at) FROM market_run_expenses e WHERE e.market_run_id=m.id AND e.status<>'rejected'),'[]'::json) expenses FROM market_runs m WHERE m.customer_id=? ORDER BY m.created_at DESC`).all(req.user.id);
+  const result=rows.map(row=>({...row,items:typeof row.items==='string'?JSON.parse(row.items):row.items||[],...(row.expenses!==undefined?{expenses:typeof row.expenses==='string'?JSON.parse(row.expenses):row.expenses||[]}:{})}));
   res.json({marketRuns:result});
 });
 
@@ -378,6 +386,32 @@ router.post('/market-runs/:id/counter',requireAuth,requireRole('customer','stude
   await flushTransactionalEmailOutboxBestEffort();
   res.json({status:'customer_countered',proposedTotal:proposed});
 });
+// PRD 6.4 step 4: the customer approves or declines spend more than 5% above the paid estimate.
+router.post('/market-runs/:id/overage',requireAuth,requireRole('customer','student'),async (req, res) => {
+  const m=await db.prepare('SELECT * FROM market_runs WHERE id=? OR reference=?').get(req.params.id,req.params.id);
+  if(!m||m.customer_id!==req.user.id)return res.status(404).json({error:'Market Run not found.'});
+  if(m.status!=='awaiting_overage_approval'||m.overage_status!=='pending')return res.status(409).json({error:'There is no price change waiting for your approval.'});
+  const decision=String(req.body?.decision||''),reason=String(req.body?.reason||'').trim().slice(0,1000);
+  if(!['approve','decline'].includes(decision))return res.status(400).json({error:'Choose approve or decline.'});
+  if(Number(req.body?.expectedOverage)!==Number(m.overage_amount))return res.status(409).json({error:'The amount changed. Refresh to see the latest total before deciding.'});
+  if(decision==='approve'){
+    try{
+      const outcome=await reconcileAndLockMarketRun(m,{actor:req.user,ip:req.ip,from:'awaiting_overage_approval',customerApproved:true});
+      await notifyPermissionUsers('market_runs.manage','Market Run overage approved',`${m.reference}: the customer approved ${formatKobo(m.overage_amount)} extra. Arrange delivery.`,'market_run',m.id);
+      await flushTransactionalEmailOutboxBestEffort();
+      return res.json({...outcome,message:'Thanks. Your approval is recorded and delivery will be arranged.'});
+    }catch(error){if(error?.status)return res.status(error.status).json({error:error.message});throw error;}
+  }
+  if(reason.length<5)return res.status(400).json({error:'Tell us what to change, in at least 5 characters.'});
+  const moved=await db.prepare(`UPDATE market_runs SET status='awaiting_expense_review',overage_status='declined',overage_reason=?,updated_at=now() WHERE id=? AND status='awaiting_overage_approval'`).run(reason,m.id);
+  if(!moved.changes)return res.status(409).json({error:'This Market Run was just updated. Refresh and try again.'});
+  await audit(req.user,'market_run.overage_declined','market_run',m.id,{status:m.status},{status:'awaiting_expense_review'},reason,req.ip);
+  await notifyPermissionUsers('market_runs.manage','Market Run overage declined',`${m.reference}: the customer declined ${formatKobo(m.overage_amount)} extra: "${reason.slice(0,160)}". Adjust the purchases.`,'market_run',m.id);
+  await notify(req.user.id,'Price change declined',`We'll adjust ${m.reference} and get back to you.`,'market_run',m.id);
+  await flushTransactionalEmailOutboxBestEffort();
+  res.json({status:'awaiting_expense_review',message:'Declined. Our team will adjust your shopping and update you.'});
+});
+
 router.post('/market-runs/:id/cancel',requireAuth,requireRole('customer','student'),async (req, res) => {
   const m=await db.prepare('SELECT * FROM market_runs WHERE id=? OR reference=?').get(req.params.id,req.params.id);
   if(!m||m.customer_id!==req.user.id)return res.status(404).json({error:'Market Run not found.'});

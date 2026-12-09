@@ -20,14 +20,17 @@ export function mediaUrl(path){
 
 // When this tab last changed server state. Notifications created by the person's
 // own action arrive right after it; the workspace adds those quietly.
+export const SESSION_ENDED_EVENT='digitrans:session-ended';
 let lastWrite=0;
 export const lastWriteAt=()=>lastWrite;
 export async function api(path,options={}){
   if(options.method&&String(options.method).toUpperCase()!=='GET')lastWrite=Date.now();
-  const headers={...(options.body&&!(options.body instanceof FormData)?{'Content-Type':'application/json'}:{}),...(options.headers||{})};
+  // Background refreshes (polling) must not keep an idle administrator session alive.
+  const {background,...fetchOptions}=options;
+  const headers={...(options.body&&!(options.body instanceof FormData)?{'Content-Type':'application/json'}:{}),...(background?{'X-DigiTrans-Background':'1'}:{}),...(options.headers||{})};
   let res;
   try{
-    res=await fetch(apiUrl(path),{credentials:'include',...options,headers,body:options.body&&!(options.body instanceof FormData)?JSON.stringify(options.body):options.body});
+    res=await fetch(apiUrl(path),{credentials:'include',...fetchOptions,headers,body:options.body&&!(options.body instanceof FormData)?JSON.stringify(options.body):options.body});
   }catch(error){
     if(error?.name==='AbortError')throw new ApiError('The request took too long. Please try again.',504,{cause:'timeout'});
     notifyConnection('error');
@@ -39,6 +42,7 @@ export async function api(path,options={}){
     throw new ApiError('DigiTrans account services are not connected to this deployment yet. Please try again shortly.',502,{contentType});
   }
   let payload={};try{payload=await res.json();}catch{}
+  if(res.status===401&&typeof window!=='undefined'&&!String(path).startsWith('/auth/'))window.dispatchEvent(new CustomEvent(SESSION_ENDED_EVENT,{detail:{reason:res.headers.get('x-session-ended')||'expired'}}));
   if(!res.ok)throw new ApiError(payload.error||'Something went wrong. Please try again.',res.status,payload.details||null);
   notifyConnection('restored');
   return payload;

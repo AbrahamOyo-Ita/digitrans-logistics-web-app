@@ -67,7 +67,7 @@ export default function Workspace({user,navigate,onLogout,showToast,locationSear
  // reloading the page.
  const loadNotices=useCallback(async()=>{
   try{
-   const d=await api('/notifications?limit=50');const list=d.notifications||[];
+   const d=await api('/notifications?limit=50',{background:true});const list=d.notifications||[];
    if(seen.current){
     const fresh=list.filter(n=>!n.is_read&&!seen.current.has(n.id));
     if(fresh.length){

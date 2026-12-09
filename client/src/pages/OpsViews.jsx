@@ -4,6 +4,7 @@ import { useApiData } from "../lib/hooks";
 import { downloadCsv } from "../lib/csv";
 import { focusRecordElement } from "../lib/focus-record";
 import { workspacePath } from "../../../shared/workspace-links.js";
+import { code128Svg } from "../../../shared/barcode.js";
 import Icon from "../components/Icon";
 import {
   Badge,
@@ -1685,7 +1686,79 @@ export function FinanceView({ showToast, user, locationSearch = "" }) {
           }}
         />
       )}
+      <CashCollections showToast={showToast} canManage={canManage} />
     </>
+  );
+}
+
+// PRD 15.2: cash fares held by riders, what was debited against earnings, and remittances.
+function CashCollections({ showToast, canManage }) {
+  const { data, loading, error, reload } = useApiData("/finance/cash-collections");
+  const [busy, setBusy] = useState("");
+  const rows = data?.collections || [];
+  const owed = rows.reduce((sum, r) => sum + Number(r.outstanding || 0), 0);
+  const remit = async (row) => {
+    const amount = window.prompt(
+      `Cash received from ${row.rider_name || "the rider"} for ${row.delivery_reference} (₦, up to ${money(row.outstanding)}):`,
+      String(Number(row.outstanding) / 100),
+    );
+    if (amount === null) return;
+    const reference = window.prompt("Receipt or transfer reference for this remittance:", "");
+    if (reference === null) return;
+    setBusy(row.id);
+    try {
+      const out = await api(`/finance/cash-collections/${row.id}/remit`, {
+        method: "POST",
+        body: { amount: Number(amount), reference },
+      });
+      showToast?.({ title: "Remittance recorded", message: out.outstanding ? `${money(out.outstanding)} still outstanding.` : "Fully remitted." });
+      reload();
+    } catch (e) {
+      showToast?.({ type: "error", message: e.message });
+    } finally {
+      setBusy("");
+    }
+  };
+  return (
+    <Card className="mt-5">
+      <div className="flex flex-wrap items-end justify-between gap-2">
+        <div>
+          <h2 className="text-sm font-bold text-ink">Cash on delivery</h2>
+          <p className="mt-1 text-[10px] text-slate-400">
+            Cash fares are debited against rider earnings first; anything left is remitted at the office.
+          </p>
+        </div>
+        <p className="text-xs font-bold text-ink">Outstanding: {money(owed)}</p>
+      </div>
+      {loading ? (
+        <Loading />
+      ) : error ? (
+        <p className="mt-4 text-xs text-rose-600">{error}</p>
+      ) : !rows.length ? (
+        <Empty compact icon="wallet" title="No cash collections" description="Cash fares riders record will appear here." />
+      ) : (
+        <div className="mt-4 overflow-x-auto">
+          <table className="w-full min-w-[640px] text-left text-xs">
+            <thead className="text-[9px] uppercase tracking-widest text-slate-400">
+              <tr><th className="py-2">Delivery</th><th>Rider</th><th>Cash</th><th>Debited from earnings</th><th>Remitted</th><th>Outstanding</th><th></th></tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {rows.map((r) => (
+                <tr key={r.id}>
+                  <td className="py-2 font-semibold text-ink">{r.delivery_reference}<p className="text-[9px] font-normal text-slate-400">{date(r.created_at)}</p></td>
+                  <td>{r.rider_name || "-"}</td>
+                  <td>{money(r.amount)}</td>
+                  <td>{money(r.offset_amount)}</td>
+                  <td>{money(r.remitted_amount)}{r.remittance_reference ? <p className="text-[9px] text-slate-400">{r.remittance_reference}</p> : null}</td>
+                  <td className={Number(r.outstanding) ? "font-bold text-amber-700" : "text-emerald-700"}>{money(r.outstanding)}</td>
+                  <td className="text-right">{canManage && Number(r.outstanding) > 0 && <Button size="sm" variant="outline" loading={busy === r.id} onClick={() => remit(r)}>Record remittance</Button>}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </Card>
   );
 }
 
@@ -2409,14 +2482,18 @@ export function OpsWaybills({
                       size="sm"
                       variant="ghost"
                       onClick={async () => {
+                        // Open the window inside the click so pop-up blockers allow it.
+                        const win = window.open("", "_blank", "width=480,height=640");
                         try {
                           const d = await api(`/ops/waybills/${w.id}/label`);
-                          window.print();
+                          if (!win) throw new Error("Allow pop-ups for this site to print labels.");
+                          printWaybillLabel(win, d);
                           showToast?.({
                             title: "Waybill label ready",
                             message: d.barcodeValue,
                           });
                         } catch (e) {
+                          win?.close();
                           showToast?.({ type: "error", message: e.message });
                         }
                       }}
@@ -4195,6 +4272,32 @@ export function ContactMessages({ showToast, locationSearch = "" }) {
   );
 }
 
+const escapeHtml = (value) =>
+  String(value ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+
+// PRD 7.4: a printable waybill label with a scannable Code 128 barcode.
+function printWaybillLabel(win, { label, barcodeValue, trackingUrl }) {
+  const row = (k, v) => `<tr><th>${escapeHtml(k)}</th><td>${escapeHtml(v || "-")}</td></tr>`;
+  const trackLink = `${window.location.origin}${trackingUrl}`;
+  win.document.open();
+  win.document.write(`<!DOCTYPE html><html><head><meta charset="utf-8"><title>Waybill ${escapeHtml(barcodeValue)}</title>
+<style>@page{size:100mm 150mm;margin:4mm}body{font:12px/1.35 system-ui,sans-serif;margin:0;color:#000}
+.label{border:2px solid #000;padding:10px;max-width:92mm}h1{font-size:15px;margin:0 0 2px}.num{font:700 20px monospace;margin:4px 0 8px}
+.bc{text-align:center;margin:6px 0 10px}.bc svg{max-width:100%;height:auto}table{width:100%;border-collapse:collapse}
+th{text-align:left;width:34%;vertical-align:top;padding:3px 4px 3px 0;font-size:10px;text-transform:uppercase;letter-spacing:.04em}
+td{padding:3px 0;font-weight:600}tr{border-top:1px solid #ccc}.route{font:700 16px system-ui;margin:6px 0}.foot{margin-top:8px;font-size:10px}
+@media screen{body{padding:16px;background:#f3f4f6}.label{background:#fff}}</style></head><body><div class="label">
+<h1>DigiTrans Logistics · Waybill</h1><div class="num">${escapeHtml(barcodeValue)}</div>
+<div class="bc">${code128Svg(barcodeValue, { moduleWidth: 2, height: 64 })}</div>
+<div class="route">${escapeHtml(label.origin)} → ${escapeHtml(label.destination || label.destination_city)}</div>
+<table>${row("Sender", `${label.sender_name} · ${label.sender_phone}`)}${row("Recipient", `${label.recipient_name} · ${label.recipient_phone}`)}${row("Destination", label.destination_city)}${row("Contents", label.item_desc)}${row("Weight", label.weight ? `${label.weight} kg` : "")}${row("Status", String(label.status || "").replaceAll("_", " "))}</table>
+<div class="foot">Track: ${escapeHtml(trackLink)}</div></div></body></html>`);
+  win.document.close();
+  // The pop-up inherits this page's CSP (no inline scripts), so print from here.
+  win.focus();
+  window.setTimeout(() => win.print(), 300);
+}
+
 function normalizePermissionSet(keys = []) {
   return normalizePermissionKeys(keys.filter((key) => key !== "admin.manage"));
 }
@@ -4742,6 +4845,23 @@ export function OpsSupport({ showToast, navigate, locationSearch = "" }) {
       setBusy(false);
     }
   };
+  const escalate = async (t) => {
+    const reason = window.prompt(
+      `Why does ${t.reference} need senior review?`,
+      "",
+    );
+    if (reason === null) return;
+    try {
+      const out = await api(`/support/${t.id}/escalate`, {
+        method: "POST",
+        body: { reason },
+      });
+      reload();
+      showToast?.({ title: "Request escalated", message: out.message });
+    } catch (e) {
+      showToast?.({ type: "error", message: e.message });
+    }
+  };
   const change = async (t, status) => {
     try {
       await api(`/support/${t.id}/status`, {
@@ -4786,6 +4906,7 @@ export function OpsSupport({ showToast, navigate, locationSearch = "" }) {
               "assigned",
               "in_progress",
               "awaiting_user",
+              "escalated",
               "resolved",
               "closed",
             ].map((s) => (
@@ -4837,6 +4958,17 @@ export function OpsSupport({ showToast, navigate, locationSearch = "" }) {
                   <Button size="sm" variant="outline" onClick={() => open(t)}>
                     Open
                   </Button>
+                  {t.escalated_at ? (
+                    <span className="rounded-full bg-rose-50 px-2.5 py-1 text-[10px] font-bold text-rose-700">
+                      Escalated
+                    </span>
+                  ) : (
+                    !["resolved", "closed"].includes(t.status) && (
+                      <Button size="sm" variant="ghost" onClick={() => escalate(t)}>
+                        Escalate
+                      </Button>
+                    )
+                  )}
                   <Select
                     className="w-auto py-2 text-xs"
                     value={t.status}

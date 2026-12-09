@@ -29,6 +29,8 @@ const migrationFiles=[
   'supabase/migrations/202611300005_vendor_bulk_billing.sql',
   'supabase/migrations/202611300006_multichannel_notification_outbox.sql',
   'supabase/migrations/202612050001_payment_reliability.sql',
+  'supabase/migrations/202612090001_market_run_counter_offers.sql',
+  'supabase/migrations/202612090002_prd_gap_closure.sql',
   'supabase/seed.sql',
 ];
 

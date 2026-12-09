@@ -1,5 +1,5 @@
 import React, { Suspense, lazy, useCallback, useEffect, useState } from "react";
-import { api } from "./lib/api";
+import { api, SESSION_ENDED_EVENT } from "./lib/api";
 import { applyDocumentHead } from "./seo/headManager";
 import PublicSite from "./pages/PublicSite";
 import {
@@ -230,6 +230,25 @@ export default function App({ initialPathname = null, initialSearch = "" }) {
     },
     [navigate, showToast],
   );
+
+  // The server ends sessions after 7 days, and administrator sessions after 2 idle hours.
+  useEffect(() => {
+    if (typeof window === "undefined" || !user) return undefined;
+    const ended = (event) => {
+      setUser(null);
+      setAuthState("ready");
+      navigate("/login", { replace: true });
+      showToast({
+        title: "Signed out",
+        message:
+          event.detail?.reason === "idle"
+            ? "You were signed out after 2 hours of inactivity. Sign in again to continue."
+            : "Your session has ended. Sign in again to continue.",
+      });
+    };
+    window.addEventListener(SESSION_ENDED_EVENT, ended);
+    return () => window.removeEventListener(SESSION_ENDED_EVENT, ended);
+  }, [user, navigate, showToast]);
 
   const logout = async () => {
     try {

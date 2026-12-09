@@ -3,7 +3,8 @@ import crypto from 'crypto';
 import db from '../db.js';
 import { requireAuth, requirePermission, notify, audit } from '../auth.js';
 import { parseDateRange, parsePagination, parseSearchQuery } from '../query-filters.js';
-import {formatKobo} from '../../shared/money.js';
+import {formatKobo,nairaToKobo} from '../../shared/money.js';
+import {EARNING_CONSUMED_SQL,earningAvailable,allocateCashOffsets} from '../rider-operations.js';
 
 const router=asyncRouter();
 const id=()=>crypto.randomUUID();
@@ -60,10 +61,10 @@ router.get('/finance/ledger',requireAuth,requirePermission('finance.read'),async
 router.post('/finance/settlements',requireAuth,requirePermission('finance.manage'),async (req, res) => {
   const cutoff=req.body?.throughDate ? String(req.body.throughDate) : new Date().toISOString().slice(0,10);
   if(!/^\d{4}-\d{2}-\d{2}$/.test(cutoff)||Number.isNaN(Date.parse(cutoff)))return res.status(400).json({error:'Choose a valid settlement cutoff date.'});
-  const eligible=(await db.prepare(`SELECT e.id,e.rider_id,e.rider_earnings,
-    COALESCE((SELECT SUM(si.amount) FROM rider_settlement_items si JOIN rider_settlements s ON s.id=si.settlement_id WHERE si.earnings_id=e.id AND s.status IN ('pending','approved','paid')),0) settled,
-    COALESCE((SELECT SUM(wi.amount) FROM rider_withdrawal_items wi JOIN withdrawal_requests w ON w.id=wi.withdrawal_id WHERE wi.earnings_id=e.id AND w.status IN ('requested','under_review','approved','processing','paid')),0) withdrawn
-    FROM rider_earnings e WHERE e.created_at::date<=?::date ORDER BY e.created_at,e.id`).all(cutoff)).map(e=>({...e,available:Math.max(0,e.rider_earnings-e.settled-e.withdrawn)})).filter(e=>e.available>0);
+  // Cash a rider collected is debited first, so settlements only pay what is truly owed.
+  for(const r of await db.prepare('SELECT DISTINCT rider_id FROM rider_cash_collections').all())await db.transaction(async()=>allocateCashOffsets(r.rider_id))();
+  const eligible=(await db.prepare(`SELECT e.id,e.rider_id,e.rider_earnings,${EARNING_CONSUMED_SQL}
+    FROM rider_earnings e WHERE e.created_at::date<=?::date ORDER BY e.created_at,e.id`).all(cutoff)).map(e=>({...e,available:earningAvailable(e)})).filter(e=>e.available>0);
   if(!eligible.length)return res.status(409).json({error:'There are no unreconciled earnings for that date.'});
   const grouped=new Map();for(const e of eligible){const list=grouped.get(e.rider_id)||[];list.push(e);grouped.set(e.rider_id,list);}
   const settlementIds=[];
@@ -121,7 +122,8 @@ router.post('/finance/settlements/:id/payout',requireAuth,requirePermission('fin
     for(const item of items){
       await db.prepare(`UPDATE rider_earnings SET settlement_status=CASE WHEN rider_earnings<=
         COALESCE((SELECT SUM(si.amount) FROM rider_settlement_items si JOIN rider_settlements st ON st.id=si.settlement_id WHERE si.earnings_id=rider_earnings.id AND st.status='paid'),0)+
-        COALESCE((SELECT SUM(wi.amount) FROM rider_withdrawal_items wi JOIN withdrawal_requests wr ON wr.id=wi.withdrawal_id WHERE wi.earnings_id=rider_earnings.id AND wr.status='paid'),0)
+        COALESCE((SELECT SUM(wi.amount) FROM rider_withdrawal_items wi JOIN withdrawal_requests wr ON wr.id=wi.withdrawal_id WHERE wi.earnings_id=rider_earnings.id AND wr.status='paid'),0)+
+        COALESCE((SELECT SUM(co.amount) FROM rider_cash_offsets co WHERE co.earnings_id=rider_earnings.id),0)
         THEN 'paid' ELSE 'pending' END WHERE id=?`).run(item.earnings_id);
       await db.prepare('INSERT INTO financial_ledger (id,reference,type,amount,related_id,related_type,description) VALUES (?,?,?,?,?,?,?)').run(id(),`SET-${s.id}-${item.earnings_id}`,'rider_payout',-item.amount,item.earnings_id,'rider_earning',`Verified payout ${payoutRef}`);
       await notify(item.rider_id,'Rider settlement paid',`Your settlement of ${formatKobo(item.amount)} has been recorded.`,'finance',s.id);
@@ -165,7 +167,8 @@ router.post('/finance/withdrawals/:id/status',requireAuth,requirePermission('fin
       const items=await db.prepare('SELECT earnings_id FROM rider_withdrawal_items WHERE withdrawal_id=?').all(w.id);
       for(const item of items)await db.prepare(`UPDATE rider_earnings SET settlement_status=CASE WHEN rider_earnings<=
         COALESCE((SELECT SUM(si.amount) FROM rider_settlement_items si JOIN rider_settlements st ON st.id=si.settlement_id WHERE si.earnings_id=rider_earnings.id AND st.status='paid'),0)+
-        COALESCE((SELECT SUM(wi.amount) FROM rider_withdrawal_items wi JOIN withdrawal_requests wr ON wr.id=wi.withdrawal_id WHERE wi.earnings_id=rider_earnings.id AND wr.status='paid'),0)
+        COALESCE((SELECT SUM(wi.amount) FROM rider_withdrawal_items wi JOIN withdrawal_requests wr ON wr.id=wi.withdrawal_id WHERE wi.earnings_id=rider_earnings.id AND wr.status='paid'),0)+
+        COALESCE((SELECT SUM(co.amount) FROM rider_cash_offsets co WHERE co.earnings_id=rider_earnings.id),0)
         THEN 'paid' ELSE 'pending' END WHERE id=?`).run(item.earnings_id);
     }
   });
@@ -183,11 +186,44 @@ router.post('/finance/market-expenses/:id/decision',requireAuth,requirePermissio
   if(!expense)return res.status(404).json({error:'Expense not found.'});
   const status=String(req.body?.status||''),reason=String(req.body?.reason||'').trim();
   if(!['approved','rejected'].includes(status)||expense.status!=='pending')return res.status(409).json({error:'This expense cannot be reviewed.'});
-  await db.prepare('UPDATE market_run_expenses SET status=? WHERE id=?').run(status,expense.id);
-  const total=(await db.prepare("SELECT COALESCE(SUM(amount),0) total FROM market_run_expenses WHERE market_run_id=? AND status='approved'").get(expense.market_run_id)).total;
-  await db.prepare('UPDATE market_runs SET estimated_items_cost=?,updated_at=now() WHERE id=?').run(total,expense.market_run_id);
+  if(status==='rejected'&&reason.length<3)return res.status(400).json({error:'Add a reason for rejecting this expense.'});
+  if(status==='approved'&&!expense.receipt_path)return res.status(409).json({error:'Upload the receipt photo before approving this expense.'});
+  // The paid estimate (estimated_items_cost) is never rewritten: the actual total is
+  // reconciled against it and locked when operations moves the run to expense approved.
+  const reviewed=await db.prepare("UPDATE market_run_expenses SET status=? WHERE id=? AND status='pending'").run(status,expense.id);
+  if(!reviewed.changes)return res.status(409).json({error:'This expense was just reviewed. Refresh and try again.'});
+  const total=Number((await db.prepare("SELECT COALESCE(SUM(amount),0) total FROM market_run_expenses WHERE market_run_id=? AND status='approved'").get(expense.market_run_id)).total);
   await audit(req.user,`market_expense.${status}`,'market_run_expense',expense.id,{status:expense.status},{status,amount:expense.amount},reason,req.ip);
   res.json({status,approvedExpenses:total});
+});
+
+// PRD 15.2: cash fares riders hold, what was offset against earnings, and remittances.
+router.get('/finance/cash-collections',requireAuth,requirePermission('finance.read'),async (_req, res) => {
+  const rows=await db.prepare(`SELECT c.id,c.reference,c.rider_id,c.amount,c.remitted_amount,c.remittance_reference,c.remitted_at,c.created_at,d.reference delivery_reference,p.full_name rider_name,
+      COALESCE((SELECT SUM(o.amount) FROM rider_cash_offsets o WHERE o.cash_collection_id=c.id),0) offset_amount
+    FROM rider_cash_collections c JOIN deliveries d ON d.id=c.delivery_id LEFT JOIN profiles p ON p.user_id=c.rider_id ORDER BY c.created_at DESC LIMIT 300`).all();
+  res.json({collections:rows.map(r=>({...r,outstanding:Math.max(0,Number(r.amount)-Number(r.remitted_amount)-Number(r.offset_amount))}))});
+});
+router.post('/finance/cash-collections/:id/remit',requireAuth,requirePermission('finance.manage'),async (req, res) => {
+  const reference=String(req.body?.reference||'').trim();
+  if(reference.length<3||reference.length>120)return res.status(400).json({error:'Enter the receipt or transfer reference for the remittance.'});
+  let amount;try{amount=nairaToKobo(req.body?.amount||0);}catch{return res.status(400).json({error:'Enter a valid amount.'});}
+  let out;
+  try{
+    out=await db.transaction(async()=>{
+      const c=await db.prepare('SELECT * FROM rider_cash_collections WHERE id=? FOR UPDATE').get(req.params.id);
+      if(!c)throw Object.assign(new Error('Cash record not found.'),{status:404});
+      const offset=Number((await db.prepare('SELECT COALESCE(SUM(amount),0) total FROM rider_cash_offsets WHERE cash_collection_id=?').get(c.id)).total);
+      const outstanding=Number(c.amount)-Number(c.remitted_amount)-offset;
+      if(amount<=0||amount>outstanding)throw Object.assign(new Error(outstanding>0?`Enter an amount up to ${formatKobo(outstanding)}.`:'Nothing is outstanding on this record.'),{status:409});
+      await db.prepare('UPDATE rider_cash_collections SET remitted_amount=remitted_amount+?,remittance_reference=?,remitted_at=now(),remitted_by=? WHERE id=?').run(amount,reference,req.user.id,c.id);
+      await db.prepare('INSERT INTO financial_ledger (id,reference,type,amount,related_id,related_type,description) VALUES (?,?,?,?,?,?,?)').run(id(),ref('LED-REMIT'),'rider_cash_remitted',amount,c.id,'rider_cash_collection',`Cash remitted (${reference})`);
+      return {c,outstanding:outstanding-amount};
+    })();
+  }catch(error){if(error?.status)return res.status(error.status).json({error:error.message});throw error;}
+  await audit(req.user,'finance.cash_remitted','rider_cash_collection',out.c.id,{remitted:Number(out.c.remitted_amount)},{remitted:Number(out.c.remitted_amount)+amount,reference},null,req.ip);
+  await notify(out.c.rider_id,'Cash remittance recorded',`${formatKobo(amount)} received (${reference}).${out.outstanding?` ${formatKobo(out.outstanding)} still to remit.`:''}`,'finance',out.c.id);
+  res.json({outstanding:out.outstanding,message:'Remittance recorded.'});
 });
 
 router.get('/finance/payments',requireAuth,requirePermission('finance.read'),async (_req, res) => res.json({payments:await db.prepare('SELECT * FROM payments ORDER BY created_at DESC LIMIT 300').all()}));

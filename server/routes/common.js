@@ -5,7 +5,7 @@ import { requireAuth, requirePermission, userHasPermission, notify, audit } from
 import { parseSearchQuery } from '../query-filters.js';
 import { ADMIN_ROLE_IDS } from '../../shared/roles.js';
 import { workspacePath } from '../../shared/workspace-links.js';
-import { dispatchSupportTicketNotification } from '../support-notifications.js';
+import { dispatchSupportTicketNotification, notifyPermissionUsers } from '../support-notifications.js';
 import {formatKobo} from '../../shared/money.js';
 
 const router=asyncRouter();
@@ -147,17 +147,19 @@ router.post('/support',requireAuth,async (req, res) => {
 router.get('/support',requireAuth,async (req, res) => {
   const staff=await canManageSupport(req.user);
   const status=String(req.query.status||'').trim()||null,search=parseSearchQuery(req.query.search);
-  if(status&&!['open','assigned','in_progress','awaiting_user','resolved','closed'].includes(status))return res.status(400).json({error:'Choose a valid support status.'});
+  if(status&&!['open','assigned','in_progress','awaiting_user','resolved','closed','escalated'].includes(status))return res.status(400).json({error:'Choose a valid support status.'});
+  // "escalated" filters by the escalation flag; the ticket keeps its working status.
+  const escalatedOnly=status==='escalated';
   const rows=staff
     ?await db.prepare(`SELECT t.*,p.full_name requester_name,u.role requester_role FROM support_tickets t JOIN profiles p ON p.user_id=t.requester_id JOIN users u ON u.id=t.requester_id
-      WHERE (CAST(? AS text) IS NULL OR t.status=?)
+      WHERE (CAST(? AS text) IS NULL OR t.status=?) AND (CAST(? AS integer)=0 OR t.escalated_at IS NOT NULL)
         AND (CAST(? AS text) IS NULL OR t.reference ILIKE ? OR t.description ILIKE ? OR p.full_name ILIKE ? OR COALESCE(t.related_id,'') ILIKE ?)
-      ORDER BY t.created_at DESC LIMIT 200`).all(status,status,search,search,search,search,search)
-    :await db.prepare(`SELECT id,reference,category,description,related_id,status,created_at,updated_at FROM support_tickets
+      ORDER BY (t.escalated_at IS NOT NULL AND t.status NOT IN ('resolved','closed')) DESC,t.created_at DESC LIMIT 200`).all(escalatedOnly?null:status,escalatedOnly?null:status,escalatedOnly?1:0,search,search,search,search,search)
+    :await db.prepare(`SELECT id,reference,category,description,related_id,status,escalated_at,created_at,updated_at FROM support_tickets
       WHERE requester_id=?
         AND (CAST(? AS text) IS NULL OR status=?)
         AND (CAST(? AS text) IS NULL OR reference ILIKE ? OR description ILIKE ?)
-      ORDER BY created_at DESC`).all(req.user.id,status,status,search,search,search);
+      ORDER BY created_at DESC`).all(req.user.id,escalatedOnly?null:status,escalatedOnly?null:status,search,search,search);
   res.json({tickets:await enrichTickets(rows,req.user,staff)});
 });
 router.get('/support/:id',requireAuth,async (req, res) => {
@@ -188,6 +190,23 @@ router.post('/support/:id/messages',requireAuth,async (req, res) => {
   await db.prepare("UPDATE support_tickets SET status=CASE WHEN status='open' THEN 'in_progress' ELSE status END,updated_at=now() WHERE id=?").run(t.id);
   res.status(201).json({id:mid,message,internal});
 });
+// PRD 17: escalate an unresolved dispute to senior staff (Super Administrators are notified).
+router.post('/support/:id/escalate',requireAuth,requirePermission('support.manage'),async (req, res) => {
+  const t=await db.prepare('SELECT * FROM support_tickets WHERE id=? OR reference=?').get(req.params.id,req.params.id);
+  if(!t)return res.status(404).json({error:'Support request not found.'});
+  if(['resolved','closed'].includes(t.status))return res.status(409).json({error:'Reopen the request before escalating it.'});
+  if(t.escalated_at)return res.status(409).json({error:'This request is already escalated.'});
+  const reason=String(req.body?.reason||'').trim();
+  if(reason.length<5)return res.status(400).json({error:'Explain why this needs escalation, in at least 5 characters.'});
+  const moved=await db.prepare('UPDATE support_tickets SET escalated_at=now(),escalated_by=?,escalation_reason=?,updated_at=now() WHERE id=? AND escalated_at IS NULL').run(req.user.id,reason.slice(0,1000),t.id);
+  if(!moved.changes)return res.status(409).json({error:'This request is already escalated.'});
+  await db.prepare('INSERT INTO support_messages (id,ticket_id,sender_id,message,is_internal) VALUES (?,?,?,?,1)').run(crypto.randomUUID(),t.id,req.user.id,`Escalated: ${reason.slice(0,1000)}`);
+  await audit(req.user,'support.escalated','support_ticket',t.id,{escalated:false},{escalated:true},reason,req.ip);
+  await notifyPermissionUsers('admin.manage','Support request escalated',`${t.reference} needs senior review: ${reason.slice(0,160)}`,'support',t.id);
+  await notify(t.requester_id,'Support request escalated',`Request ${t.reference} has been escalated to a senior team member.`,'support',t.id);
+  res.json({escalated:true,message:'Escalated to senior staff.'});
+});
+
 router.post('/support/:id/status',requireAuth,requirePermission('support.manage'),async (req, res) => {
   const t=await db.prepare('SELECT * FROM support_tickets WHERE id=? OR reference=?').get(req.params.id,req.params.id);
   if(!t)return res.status(404).json({error:'Support request not found.'});
