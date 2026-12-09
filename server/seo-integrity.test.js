@@ -51,7 +51,7 @@ test('all indexable public routes have unique titles, <=155 char descriptions, a
 });
 
 test('auth, workspace, tracking queries, and unknown routes are marked noindex', () => {
-  for (const route of ['/login', '/register', '/forgot-password', '/reset-password', '/auth/verify', '/admin/invite', '/workspace', '/ops/dashboard', '/customer/booking']) {
+  for (const route of ['/login', '/register', '/forgot-password', '/reset-password', '/auth/verify', '/admin/invite', '/vendor/invite', '/workspace', '/ops/dashboard', '/customer/booking']) {
     const meta = resolveRouteMeta(route, '');
     assert.equal(meta.indexable, false, `${route} must not be indexable`);
     assert.equal(meta.robots, 'noindex, nofollow');

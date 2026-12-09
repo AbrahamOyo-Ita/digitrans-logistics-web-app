@@ -1687,11 +1687,97 @@ export function FinanceView({ showToast, user, locationSearch = "" }) {
         />
       )}
       <CashCollections showToast={showToast} canManage={canManage} />
+      <TrialBalance />
     </>
   );
 }
 
 // PRD 15.2: cash fares held by riders, what was debited against earnings, and remittances.
+const ACCOUNT_LABELS = {
+  cash_paystack: "Paystack balance",
+  cash_bank: "Bank account",
+  cash_office: "Office cash",
+  customer_receipts: "Customer receipts (clearing)",
+  delivery_revenue: "Delivery revenue",
+  rider_payable: "Owed to riders",
+  rider_cash_held: "Cash held by riders",
+  investor_funds_pending: "Investor funds under review",
+  investor_capital: "Investor capital",
+  investor_returns_expense: "Investor returns expense",
+  investor_payable: "Owed to investors",
+  unclassified_debits: "Unclassified (debits)",
+  unclassified_credits: "Unclassified (credits)",
+};
+function TrialBalance() {
+  const { data, loading, error, reload } = useApiData("/finance/trial-balance");
+  const accounts = data?.accounts || [];
+  return (
+    <Card className="mt-5">
+      <div className="flex flex-wrap items-end justify-between gap-2">
+        <div>
+          <h2 className="text-sm font-bold text-ink">Trial balance</h2>
+          <p className="mt-1 text-[10px] text-slate-400">
+            Every ledger entry is posted as a matching debit and credit. Totals must agree.
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          {data && (
+            <Badge status={data.balanced ? "balanced" : "unbalanced"} />
+          )}
+          <Button size="sm" variant="ghost" icon="refresh" onClick={reload}>
+            Refresh
+          </Button>
+        </div>
+      </div>
+      {loading ? (
+        <Loading />
+      ) : error ? (
+        <p className="mt-3 text-sm text-rose-600">{error}</p>
+      ) : !accounts.length ? (
+        <p className="mt-3 text-xs text-slate-400">No posted entries yet.</p>
+      ) : (
+        <div className="mt-3 overflow-x-auto">
+          <table className="w-full text-xs">
+            <thead>
+              <tr className="text-left text-[10px] uppercase text-slate-400">
+                <th className="py-1.5">Account</th>
+                <th className="py-1.5 text-right">Debit</th>
+                <th className="py-1.5 text-right">Credit</th>
+                <th className="py-1.5 text-right">Balance</th>
+              </tr>
+            </thead>
+            <tbody>
+              {accounts.map((a) => (
+                <tr key={a.account} className="border-t border-slate-100">
+                  <td className="py-1.5 text-ink">
+                    {ACCOUNT_LABELS[a.account] || a.account}
+                  </td>
+                  <td className="py-1.5 text-right">{money(a.debit)}</td>
+                  <td className="py-1.5 text-right">{money(a.credit)}</td>
+                  <td className="py-1.5 text-right font-semibold">
+                    {a.balance < 0 ? `(${money(-a.balance)}) Cr` : `${money(a.balance)} Dr`}
+                  </td>
+                </tr>
+              ))}
+              <tr className="border-t-2 border-slate-200 font-bold">
+                <td className="py-1.5">Total</td>
+                <td className="py-1.5 text-right">{money(data.totals.debit)}</td>
+                <td className="py-1.5 text-right">{money(data.totals.credit)}</td>
+                <td />
+              </tr>
+            </tbody>
+          </table>
+          {data.unpostedEntries > 0 && (
+            <p className="mt-2 text-[10px] text-amber-600">
+              {data.unpostedEntries} ledger entr{data.unpostedEntries === 1 ? "y has" : "ies have"} no journal posting.
+            </p>
+          )}
+        </div>
+      )}
+    </Card>
+  );
+}
+
 function CashCollections({ showToast, canManage }) {
   const { data, loading, error, reload } = useApiData("/finance/cash-collections");
   const [busy, setBusy] = useState("");
@@ -2573,6 +2659,8 @@ export function FinanceWithdrawals({
     return `/finance/withdrawals?${p.toString()}`;
   }, [page, filters]);
   const { data, loading, error, reload } = useApiData(path);
+  const payoutConfig = useApiData("/finance/payouts/config");
+  const paystackTransfers = !!payoutConfig.data?.paystackTransfers;
   const [payout, setPayout] = useState(null),
     [working, setWorking] = useState(""),
     canManage = hasPermission(user, "finance.manage");
@@ -2604,6 +2692,33 @@ export function FinanceWithdrawals({
       showToast?.({
         title: "Withdrawal updated",
         message: `${w.reference} · ${status}`,
+      });
+      reload();
+    } catch (e) {
+      showToast?.({ type: "error", message: e.message });
+    } finally {
+      setWorking("");
+    }
+  };
+  const transfer = async (w, verify = false) => {
+    if (
+      !verify &&
+      !window.confirm(
+        `Send ${money(w.amount)} to ${w.rider_name} through Paystack now?`,
+      )
+    )
+      return;
+    setWorking(w.id);
+    try {
+      const result = await api(
+        `/finance/withdrawals/${w.id}/transfer${verify ? "/verify" : ""}`,
+        { method: "POST" },
+      );
+      showToast?.({
+        title: verify ? "Transfer checked" : "Paystack payout started",
+        message:
+          result.message ||
+          `${w.reference} · ${statusLabel(result.status || "processing")}`,
       });
       reload();
     } catch (e) {
@@ -2663,6 +2778,7 @@ export function FinanceWithdrawals({
                   "processing",
                   "paid",
                   "rejected",
+                  "failed",
                 ].map((s) => (
                   <option key={s} value={s}>
                     {statusLabel(s)}
@@ -2718,6 +2834,11 @@ export function FinanceWithdrawals({
                   <p className="mt-1 text-[10px] text-slate-400">
                     {w.reference} · {w.destination_account}
                   </p>
+                  {w.failure_reason && w.status !== "paid" && (
+                    <p className="mt-1 text-[10px] text-rose-600">
+                      Last payout attempt: {w.failure_reason}
+                    </p>
+                  )}
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
                   <Badge status={w.status} />
@@ -2731,20 +2852,46 @@ export function FinanceWithdrawals({
                       Approve
                     </Button>
                   )}
+                  {w.status === "approved" &&
+                    canManage &&
+                    paystackTransfers && (
+                      <Button
+                        size="sm"
+                        icon="wallet"
+                        disabled={working === w.id}
+                        onClick={() => transfer(w)}
+                      >
+                        Pay via Paystack
+                      </Button>
+                    )}
                   {w.status === "approved" && canManage && (
                     <Button
                       size="sm"
                       variant="outline"
                       onClick={() => move(w, "processing")}
                     >
-                      Processing
+                      {paystackTransfers ? "Pay manually" : "Processing"}
                     </Button>
                   )}
-                  {w.status === "processing" && canManage && (
-                    <Button size="sm" onClick={() => setPayout(w)}>
-                      Verify payout
-                    </Button>
-                  )}
+                  {w.status === "processing" &&
+                    canManage &&
+                    w.transfer_reference && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={working === w.id}
+                        onClick={() => transfer(w, true)}
+                      >
+                        Check transfer
+                      </Button>
+                    )}
+                  {w.status === "processing" &&
+                    canManage &&
+                    !w.transfer_reference && (
+                      <Button size="sm" onClick={() => setPayout(w)}>
+                        Verify payout
+                      </Button>
+                    )}
                   {navigate && (
                     <Button
                       size="sm"

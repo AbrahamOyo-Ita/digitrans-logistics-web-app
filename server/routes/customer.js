@@ -2,6 +2,7 @@ import {asyncRouter} from '../async-router.js';
 import crypto from 'crypto';
 import db from '../db.js';
 import { requireAuth, requireRole, ADMIN_ROLES, userHasPermission, notify, audit, getSessionUser } from '../auth.js';
+import {actAsVendorOwner} from '../vendor-staff.js';
 import { calculateDeliveryFee, calculateWaybillFee } from '../pricing.js';
 import { parseDateRange, parsePagination, parseSearchQuery } from '../query-filters.js';
 import { flushTransactionalEmailOutboxBestEffort } from '../email-outbox.js';
@@ -79,7 +80,7 @@ router.get('/pricing', async (_req, res) => {
 });
 router.post('/pricing/quote', async (req, res) => {
   try {
-    const sessionUser=await getSessionUser(req.cookies?.session);
+    const sessionUser=(await actAsVendorOwner(await getSessionUser(req.cookies?.session))).user||null;
     const student=sessionUser?.role==='student'?await db.prepare('SELECT verification_status,expires_at FROM student_profiles WHERE user_id=?').get(sessionUser.id):null;
     const isStudent=student?.verification_status==='approved'&&(!student.expires_at||new Date(student.expires_at)>=new Date());
     const isVendor=sessionUser?.role==='vendor'&&(await db.prepare("SELECT approval_status FROM vendors WHERE user_id=?").get(sessionUser.id))?.approval_status==='approved';

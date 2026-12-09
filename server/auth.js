@@ -1,11 +1,13 @@
 import crypto from 'node:crypto';
 import db from './db.js';
 import {createSupabaseUserClient,getSupabaseAdmin} from './supabase.js';
+import {actAsVendorOwner,vendorStaffAllows} from './vendor-staff.js';
 import {getSessionCookieOptions} from './config.js';
 import {buildUserIdentifierPredicate} from './phone.js';
 import {APP_ROLES,ADMIN_ROLE_IDS} from '../shared/roles.js';
 import {auditJson,auditText,AUDIT_CHAIN_GENESIS,calculateAuditHash} from './audit.js';
 import {mfaStateFor} from './mfa.js';
+import {queueNotificationSms} from './sms.js';
 
 export const ADMIN_ROLES=ADMIN_ROLE_IDS;
 const ROLE_SET=new Set(APP_ROLES);
@@ -124,7 +126,11 @@ export async function requireAuth(req,res,next){
     const user=await getSessionUser(req.cookies?.session);
     if(!user)return res.status(401).json({error:'Unauthenticated'});
     if(user.mfa&&user.mfa!=='verified')return res.status(403).json({error:'Two-factor authentication is required.',mfa:user.mfa});
-    req.user={...user,requestId:req.requestId||null,userAgent:String(req.get?.('user-agent')||'').slice(0,300)};next();
+    // Vendor staff work inside the owner's business account, limited by their staff role.
+    const acting=await actAsVendorOwner(user);
+    if(acting.forbidden)return res.status(403).json({error:'Your access to this business account has ended.'});
+    if(acting.user.staff&&!vendorStaffAllows(acting.user.staff.role,req.method,req.originalUrl||req.url))return res.status(403).json({error:'Your staff role does not allow this action. Ask the business owner.'});
+    req.user={...acting.user,requestId:req.requestId||null,userAgent:String(req.get?.('user-agent')||'').slice(0,300)};next();
   }catch(error){next(error);}
 }
 
@@ -175,8 +181,8 @@ export async function audit(actor,action,recordType,recordId,prev,nextValue,reas
     const head=await db.prepare('SELECT last_sequence,last_hash FROM public.audit_chain_heads WHERE id=1 FOR UPDATE').get();
     if(!head)throw new Error('Audit chain head is unavailable.');
     const event={
-      chain_sequence:Number(head.last_sequence)+1,id:crypto.randomUUID(),actor_id:actor?.id||null,
-      actor_role:String(actor?.role||'system').slice(0,80),actor_email:actor?.email?String(actor.email).trim().toLowerCase().slice(0,180):null,
+      chain_sequence:Number(head.last_sequence)+1,id:crypto.randomUUID(),actor_id:actor?.staff?.id||actor?.id||null,
+      actor_role:String(actor?.staff?`vendor_staff:${actor.staff.role}`:actor?.role||'system').slice(0,80),actor_email:actor?.email?String(actor.email).trim().toLowerCase().slice(0,180):null,
       actor_name:actor?.full_name?String(actor.full_name).trim().slice(0,120):null,
       action:String(action||'unknown').slice(0,160),record_type:recordType?String(recordType).slice(0,120):null,
       record_id:recordId==null?null:String(recordId).slice(0,240),prev_value:auditJson(prev),new_value:auditJson(nextValue),
@@ -201,6 +207,7 @@ export async function notify(userId,title,message,type='info',relatedId=null){
   const notificationId=crypto.randomUUID();
   await db.prepare('INSERT INTO public.notifications (id,user_id,title,message,type,related_id) VALUES (?,?,?,?,?,?)').run(notificationId,userId,title,message,type,relatedId);
   await db.prepare("INSERT INTO public.multichannel_notification_outbox (id,user_id,notification_id,channels,payload) VALUES (?,?,?,'{push}',CAST(? AS jsonb))").run(crypto.randomUUID(),userId,notificationId,JSON.stringify({title,message,type,relatedId}));
+  await queueNotificationSms({userId,notificationId,title,message});
 }
 
 export async function registerSupabaseUser({email,password,metadata,role,status='pending_verification',redirectTo}={}){

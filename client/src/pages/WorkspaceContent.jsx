@@ -10,7 +10,7 @@ import ProfilePhotoCard from '../components/ProfilePhotoCard';
 import {BookingForm,DeliveryList,MarketRunsView,WaybillsView,ProfileView,DocumentsView,SupportView} from './CustomerViews';
 import {ADMIN_ROLE_IDS} from '../../../shared/roles.js';
 import {RiderOverview,RiderJobsPage,RiderEarnings,RiderProfile} from './RiderViews';
-import {VendorBulk,VendorOverview,VendorProfile} from './VendorViews';
+import {VendorBulk,VendorOverview,VendorProfile,VendorTeam} from './VendorViews';
 import {InvestorOverview,OpportunitiesView,InvestorApplications,InvestorProfile,InvestorWithdrawals} from './InvestorViews';
 import {OpsOverview,NeedsAttentionSection,NeedsAttentionView,ApplicationsView,AccountsView,FinanceView,FinanceWithdrawals,PricingView,OpsWaybills,OpsInvestments,ContentManagement,AuditView,AdminTeam,OpsSupport,ContactMessages} from './OpsViews';
 
@@ -55,6 +55,7 @@ export default function WorkspaceContent({user,page,navigate,showToast,locationS
  if(page==='attention')return <NeedsAttentionView navigate={navigate}/>;
  if(page==='booking')return <BookingForm user={user} admin={isAdmin} navigate={navigate} showToast={showToast} locationSearch={locationSearch}/>;
  if(page==='bulk'&&role==='vendor')return <VendorBulk showToast={showToast}/>;
+ if(page==='team'&&role==='vendor'&&!user.vendor_staff)return <VendorTeam showToast={showToast}/>;
  if(page==='deliveries'||page==='history')return <DeliveryList user={user} navigate={navigate} showToast={showToast} ops={isAdmin} locationSearch={locationSearch}/>;
  if(page==='market')return <MarketRunsView user={user} showToast={showToast} navigate={navigate} locationSearch={locationSearch}/>;
  if(page==='waybills')return isAdmin&&can('waybills.manage')?<OpsWaybills user={user} showToast={showToast} navigate={navigate} locationSearch={locationSearch}/>:<WaybillsView user={user} showToast={showToast} navigate={navigate} locationSearch={locationSearch}/>;
@@ -63,7 +64,7 @@ export default function WorkspaceContent({user,page,navigate,showToast,locationS
  if(page==='profile'){
   const photo=<ProfilePhotoCard user={user} onUserChange={onUserChange} showToast={showToast}/>;
   if(role==='rider')return <>{photo}<RiderProfile user={user} showToast={showToast}/></>;
-  if(role==='vendor')return <>{photo}<VendorProfile showToast={showToast}/></>;
+  if(role==='vendor')return <>{photo}{user.vendor_staff?<ProfileView user={user} showToast={showToast}/>:<VendorProfile showToast={showToast}/>}</>;
   if(role==='investor')return <>{photo}<InvestorProfile user={user} showToast={showToast}/></>;
   return <>{photo}<ProfileView user={user} showToast={showToast}/></>;
  }

@@ -36,6 +36,7 @@ export const NOINDEX_PATHS = Object.freeze([
   '/reset-password',
   '/auth/verify',
   '/admin/invite',
+  '/vendor/invite',
   '/workspace',
   '/payment/return',
 ]);
@@ -194,6 +195,7 @@ export function resolveRouteMeta(rawPath = '/', search = '') {
       '/reset-password': 'Choose a new password | DigiTrans Logistics',
       '/auth/verify': 'Verify email | DigiTrans Logistics',
       '/admin/invite': 'Administrator invitation | DigiTrans Logistics',
+      '/vendor/invite': 'Business team invitation | DigiTrans Logistics',
       '/payment/return': 'Payment status | DigiTrans Logistics',
     };
     return {

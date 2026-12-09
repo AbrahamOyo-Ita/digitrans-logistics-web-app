@@ -448,3 +448,178 @@ export function VendorBulk({ showToast }) {
     </>
   );
 }
+
+const STAFF_ROLE_LABELS = {
+  manager: "Manager",
+  dispatcher: "Dispatcher",
+  viewer: "Viewer",
+};
+
+export function VendorTeam({ showToast }) {
+  const { data, loading, error, reload } = useApiData("/vendor/staff");
+  const [form, setForm] = useState({ fullName: "", email: "", role: "dispatcher" });
+  const [busy, setBusy] = useState("");
+  const staff = data?.staff || [],
+    roles = data?.roles || {};
+  const send = async (body, key = "invite") => {
+    setBusy(key);
+    try {
+      const out = await api("/vendor/staff", { method: "POST", body });
+      showToast?.({
+        type: out.emailSent ? undefined : "error",
+        title: out.emailSent ? "Invitation sent" : "Invitation saved",
+        message:
+          out.message ||
+          (out.debugInviteUrl ? `Dev link: ${out.debugInviteUrl}` : body.email),
+      });
+      if (key === "invite") setForm({ fullName: "", email: "", role: "dispatcher" });
+      reload();
+    } catch (e) {
+      showToast?.({ type: "error", message: e.message });
+    } finally {
+      setBusy("");
+    }
+  };
+  const update = async (member, body) => {
+    if (
+      body.status === "revoked" &&
+      !window.confirm(`Remove ${member.full_name}'s access to this business account?`)
+    )
+      return;
+    setBusy(member.id);
+    try {
+      await api(`/vendor/staff/${member.id}`, { method: "PATCH", body });
+      showToast?.({
+        title: body.status === "revoked" ? "Access removed" : "Role updated",
+        message: member.email,
+      });
+      reload();
+    } catch (e) {
+      showToast?.({ type: "error", message: e.message });
+    } finally {
+      setBusy("");
+    }
+  };
+  return (
+    <>
+      <PageTitle
+        eyebrow="Team"
+        title="Staff logins"
+        description="Give your staff their own sign-in. Everyone works inside this business account; every action is recorded under the person who did it."
+      />
+      <Card className="mb-4">
+        <form
+          className="grid gap-3 sm:grid-cols-2 xl:grid-cols-[1fr_1fr_14rem_auto] xl:items-end"
+          onSubmit={(e) => {
+            e.preventDefault();
+            send(form);
+          }}
+        >
+          <Field label="Full name" required>
+            <Input
+              value={form.fullName}
+              onChange={(e) => setForm({ ...form, fullName: e.target.value })}
+              minLength={2}
+              maxLength={100}
+              required
+            />
+          </Field>
+          <Field label="Work email" required>
+            <Input
+              type="email"
+              value={form.email}
+              onChange={(e) => setForm({ ...form, email: e.target.value })}
+              required
+            />
+          </Field>
+          <Field label="Role">
+            <Select
+              value={form.role}
+              onChange={(e) => setForm({ ...form, role: e.target.value })}
+            >
+              {Object.keys(STAFF_ROLE_LABELS).map((r) => (
+                <option key={r} value={r}>
+                  {STAFF_ROLE_LABELS[r]}
+                </option>
+              ))}
+            </Select>
+          </Field>
+          <Button type="submit" icon="plus" loading={busy === "invite"}>
+            Send invite
+          </Button>
+        </form>
+        {roles[form.role] && (
+          <p className="mt-2 text-[10px] text-slate-400">{roles[form.role]}</p>
+        )}
+      </Card>
+      {loading ? (
+        <Loading />
+      ) : error ? (
+        <p className="text-sm text-rose-600">{error}</p>
+      ) : !staff.length ? (
+        <Empty icon="user" title="No staff yet" description="Invite a dispatcher or manager to share the work." />
+      ) : (
+        <div className="space-y-3">
+          {staff.map((m) => (
+            <Card key={m.id} padding="p-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <p className="text-sm font-bold text-ink">{m.full_name}</p>
+                  <p className="mt-1 text-[10px] text-slate-400">
+                    {m.email} ·{" "}
+                    {m.status === "active"
+                      ? `joined ${date(m.accepted_at)}`
+                      : m.status === "invited"
+                        ? `invited ${date(m.created_at)}`
+                        : "access removed"}
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Badge status={m.status} />
+                  {m.status !== "revoked" ? (
+                    <Select
+                      aria-label={`Role for ${m.full_name}`}
+                      value={m.role}
+                      disabled={busy === m.id}
+                      onChange={(e) => update(m, { role: e.target.value })}
+                    >
+                      {Object.keys(STAFF_ROLE_LABELS).map((r) => (
+                        <option key={r} value={r}>
+                          {STAFF_ROLE_LABELS[r]}
+                        </option>
+                      ))}
+                    </Select>
+                  ) : (
+                    <span className="text-xs text-slate-500">{STAFF_ROLE_LABELS[m.role]}</span>
+                  )}
+                  {m.status !== "active" && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      loading={busy === `resend-${m.id}`}
+                      onClick={() =>
+                        send({ fullName: m.full_name, email: m.email, role: m.role }, `resend-${m.id}`)
+                      }
+                    >
+                      {m.status === "revoked" ? "Invite again" : "Resend"}
+                    </Button>
+                  )}
+                  {m.status !== "revoked" && (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      disabled={busy === m.id}
+                      onClick={() => update(m, { status: "revoked" })}
+                    >
+                      Remove
+                    </Button>
+                  )}
+                </div>
+              </div>
+            </Card>
+          ))}
+        </div>
+      )}
+    </>
+  );
+}

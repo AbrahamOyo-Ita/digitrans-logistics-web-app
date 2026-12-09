@@ -8,6 +8,7 @@ import {isEmailConfigured,sendEmail} from '../email.js';
 import {createAuthEmailTemplate} from '../email-templates.js';
 import {buildUserIdentifierPredicate,normalizePhoneNumber} from '../phone.js';
 import {getSessionCookieOptions} from '../config.js';
+import {activeVendorMembership,acceptVendorStaffInvite} from '../vendor-staff.js';
 import {logger} from '../logger.js';
 import {getSupabaseAdmin,readSupabaseConfig} from '../supabase.js';
 import {PUBLIC_SIGNUP_ROLES} from '../../shared/roles.js';
@@ -61,6 +62,15 @@ function publicProfileSql(){
 async function publicProfile(userId){
   const user=await db.prepare(publicProfileSql()).get(userId);
   if(!user)return null;
+  if(user.role==='vendor'&&user.vendor_approval_status==null){
+    // Staff logins borrow the owner's business details and approval.
+    const membership=await activeVendorMembership(user.id);
+    if(membership){
+      const business=await db.prepare('SELECT business_name,category,contact_person,business_address,service_location,description,operating_hours,approval_status,rejection_reason FROM public.vendors WHERE user_id=?').get(membership.vendor_id);
+      Object.assign(user,business||{},{vendor_approval_status:business?.approval_status,vendor_rejection_reason:business?.rejection_reason});
+      user.vendor_staff={role:membership.role,vendorId:membership.vendor_id,businessName:membership.business_name};
+    }
+  }
   if(user.role==='vendor'){user.approval_status=user.vendor_approval_status;user.rejection_reason=user.vendor_rejection_reason;}
   if(user.role==='investor'){user.address=user.investor_address;}
   if(user.role==='student')user.verification_status=user.student_verification_status;
@@ -321,6 +331,20 @@ router.post('/accept-admin-invite',async(req,res)=>{
   }
 });
 
+router.post('/accept-vendor-invite',async(req,res)=>{
+  const {memberId,invite,email,token,password,confirmPassword}=req.body||{};
+  const value=String(password||'');
+  if(value.length<8||value.length>128||!/[A-Z]/.test(value)||!/[a-z]/.test(value)||!/[0-9]/.test(value)||!/[^A-Za-z0-9]/.test(value))return res.status(400).json({error:'Password must be 8–128 characters and include uppercase, lowercase, a number, and a special character.'});
+  if(value!==String(confirmPassword||''))return res.status(400).json({error:'Passwords do not match.'});
+  try{
+    const result=await acceptVendorStaffInvite({memberId:memberId||invite,email,token,password:value},{ip:req.ip});
+    res.json({message:'Your password is set. Sign in to open the business workspace.',role:result.role});
+  }catch(error){
+    logger.warn('auth.vendor_invite_accept_failed',{requestId:req.requestId,status:error?.status||500});
+    res.status(error?.status||400).json({error:error?.status?error.message:'This invitation could not be completed. Ask the business owner to resend it.'});
+  }
+});
+
 router.post('/resend-verification',async(req,res)=>{
   const email=String(req.body?.email||'').trim().toLowerCase();
   const generic={message:'If that account is waiting for email verification, a fresh verification link has been requested.'};
@@ -399,16 +423,20 @@ router.post('/logout',async(req,res)=>{
   res.json({ok:true});
 });
 
+// PRD 7.6: reset links work once, for 15 minutes, whatever the Supabase OTP expiry is set to.
+export const PASSWORD_RESET_MINUTES=15;
+const resetTokenDigest=token=>crypto.createHash('sha256').update(String(token)).digest('hex');
 router.post('/forgot-password',async(req,res)=>{
   const identifier=String(req.body?.identifier||'').trim(),generic={message:'If an account matches those details, recovery instructions will be sent.'};
   if(!identifier)return res.json(generic);
   let identifierPredicate;
   try{identifierPredicate=buildUserIdentifierPredicate(identifier,{emailColumn:'u.email',phoneColumn:'u.phone'});}catch{return res.json(generic);}
-  const row=await db.prepare(`SELECT u.email,p.full_name FROM public.users u LEFT JOIN public.profiles p ON p.user_id=u.id WHERE ${identifierPredicate.sql}`).get(...identifierPredicate.params);
+  const row=await db.prepare(`SELECT u.id,u.email,p.full_name FROM public.users u LEFT JOIN public.profiles p ON p.user_id=u.id WHERE ${identifierPredicate.sql}`).get(...identifierPredicate.params);
   if(!row?.email)return res.json(generic);
   if(process.env.NODE_ENV==='production'&&!isEmailConfigured())return res.json(generic);
   try{
     const token=await sendSupabaseRecovery(row.email),url=verificationUrl(req,{token,email:row.email,type:'recovery'});
+    await db.prepare(`INSERT INTO public.password_reset_requests (token_digest,user_id,expires_at) VALUES (?,?,now()+(? * interval '1 minute')) ON CONFLICT (token_digest) DO NOTHING`).run(resetTokenDigest(token),row.id,PASSWORD_RESET_MINUTES);
     if(!isEmailConfigured())return res.json({...generic,...(process.env.NODE_ENV!=='production'?{debugVerificationUrl:url.href}:{})});
     await sendEmail({to:row.email,...createAuthEmailTemplate({kind:'recovery',name:row.full_name,actionUrl:url.href})});
   }catch(error){logger.error('auth.password_recovery_failed',{requestId:req.requestId,error});}
@@ -419,8 +447,19 @@ router.post('/reset-password',async(req,res)=>{
   const email=String(req.body?.email||'').trim().toLowerCase(),token=String(req.body?.token||''),password=String(req.body?.password||''),confirm=String(req.body?.confirmPassword||'');
   if(password.length<8||password.length>128||!/[A-Z]/.test(password)||!/[a-z]/.test(password)||!/[0-9]/.test(password)||!/[^A-Za-z0-9]/.test(password))return res.status(400).json({error:'Password must be 8–128 characters and include uppercase, lowercase, a number, and a special character.'});
   if(password!==confirm)return res.status(400).json({error:'Passwords do not match.'});
+  const expired={error:'This recovery link is invalid or has expired. Request a new one.'};
+  if(!token||!email)return res.status(400).json(expired);
+  const digest=resetTokenDigest(token);
+  const claim=await db.prepare(`UPDATE public.password_reset_requests r SET used_at=now() FROM public.users u
+    WHERE r.token_digest=? AND r.used_at IS NULL AND r.expires_at>now() AND u.id=r.user_id AND lower(u.email)=? RETURNING r.user_id`).get(digest,email);
+  if(!claim)return res.status(400).json(expired);
   try{await resetSupabasePassword({email,token,password});}
-  catch(error){return res.status(error?.status||400).json({error:error?.status?error.message:'This recovery link is invalid or has expired.'});}
+  catch(error){
+    await db.prepare('UPDATE public.password_reset_requests SET used_at=NULL WHERE token_digest=?').run(digest);
+    return res.status(error?.status||400).json({error:error?.status?error.message:expired.error});
+  }
+  // A newer link supersedes older ones, and a completed reset retires every outstanding link.
+  await db.prepare('UPDATE public.password_reset_requests SET used_at=COALESCE(used_at,now()) WHERE user_id=?').run(claim.user_id);
   clearSession(res);res.json({message:'Password updated. Sign in with your new password.'});
 });
 

@@ -1,4 +1,5 @@
 import db from './db.js';
+import {flushSmsOutboxBestEffort} from './sms.js';
 import {logger} from './logger.js';
 import {isEmailConfigured,sendEmail} from './email.js';
 import {createTransactionalEmailTemplate} from './email-templates.js';
@@ -101,7 +102,12 @@ export async function processTransactionalEmailOutbox({client=db,env=process.env
  * Best-effort bounded flush for request handlers in serverless environments where
  * background tasks cannot outlive the HTTP response. Never throws or blocks beyond timeoutMs.
  */
-export async function flushTransactionalEmailOutboxBestEffort({limit=6,concurrency=3,timeoutMs=1800,env=process.env}={}){
+export async function flushTransactionalEmailOutboxBestEffort(options={}){
+ // SMS for the same event drains alongside email; neither blocks the other.
+ const [email]=await Promise.all([drainEmailBestEffort(options),flushSmsOutboxBestEffort()]);
+ return email;
+}
+async function drainEmailBestEffort({limit=6,concurrency=3,timeoutMs=1800,env=process.env}={}){
  if(!isEmailConfigured(env))return null;
  let timer;
  try{

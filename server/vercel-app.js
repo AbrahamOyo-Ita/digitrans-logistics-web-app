@@ -66,7 +66,7 @@ app.use('/api/auth/login',authLimit);
 app.use('/api/auth/register',authLimit);
 app.use('/api/auth/forgot-password',authLimit);
 app.use('/api/auth/resend-verification',authLimit);
-app.use(["/api/auth/reset-password","/api/auth/verify-email","/api/auth/accept-admin-invite"],authTokenLimit);
+app.use(["/api/auth/reset-password","/api/auth/verify-email","/api/auth/accept-admin-invite","/api/auth/accept-vendor-invite"],authTokenLimit);
 app.use("/api/auth/change-password",passwordChangeLimit);
 app.use("/api/auth/mfa",mfaLimit);
 app.use("/api/auth/profile/photo",(req,res,next)=>req.method==="POST"?uploadLimit(req,res,next):next());

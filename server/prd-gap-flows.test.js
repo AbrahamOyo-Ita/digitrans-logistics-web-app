@@ -181,7 +181,7 @@ test('PRD flows: Market Run reconciliation, dispatch window, pickup proof, deliv
   assert.equal(remit.status,200);assert.equal(remit.data.outstanding,0);
   assert.equal((await call('rider','/rider/history')).data.cashOwed,0);
   const ledger=(await pg.query("SELECT type,amount FROM financial_ledger WHERE related_id IN ($1,$2) ORDER BY created_at",[dId,cc.id])).rows.map(r=>[r.type,Number(r.amount)]);
-  assert.deepEqual(ledger.map(r=>r[0]).sort(),['cash_collected_by_rider','digitrans_share','rider_cash_remitted','rider_earning']);
+  assert.deepEqual(ledger.map(r=>r[0]).sort(),['cash_collected_by_rider','digitrans_share','rider_cash_offset','rider_cash_remitted','rider_earning']);
   assert.equal((await call('customer',`/ops/deliveries/${dId}/cash-collected`,{})).status,403,'customers cannot record cash');
 
   // ---- Support escalation.

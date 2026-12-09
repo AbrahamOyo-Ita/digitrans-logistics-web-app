@@ -6,6 +6,7 @@ import {initializePaystackPayment,settleVerifiedPayment,verifyPaystackPayment,ve
 import {applyFailedPaystackPayment} from '../payment-rpc.js';
 import {reserveRefund,updateRefundFromProvider,applyRefundWebhook,reconcileRefund} from '../refunds.js';
 import {refundPaystackPayment} from '../payments.js';
+import {completeWithdrawalTransfer} from '../payouts.js';
 import {parseDateRange,parsePagination,parseSearchQuery} from '../query-filters.js';
 import {flushTransactionalEmailOutboxBestEffort} from '../email-outbox.js';
 import {logger} from '../logger.js';
@@ -169,6 +170,10 @@ router.post('/payments/paystack/webhook',async(req,res)=>{
   if(['refund.pending','refund.processing','refund.processed','refund.failed'].includes(String(event.event||''))){
     try{return (await applyRefundWebhook(data,event.event))?res.status(200).json({received:true}):res.status(503).json({received:true,reconciled:false});}
     catch(error){logger.error('payments.refund_webhook_failed',{requestId:req.requestId,error});return res.status(503).json({received:true,reconciled:false});}
+  }
+  if(['transfer.success','transfer.failed','transfer.reversed'].includes(String(event.event||''))){
+    try{await completeWithdrawalTransfer({reference:data?.reference,providerStatus:String(event.event).split('.')[1],reason:data?.reason||data?.failures||null});return res.status(200).json({received:true});}
+    catch(error){logger.error('payments.transfer_webhook_failed',{requestId:req.requestId,error});return res.status(503).json({received:true,reconciled:false});}
   }
   if(!data?.reference||!['charge.success','charge.failed','charge.abandoned'].includes(String(event.event||'')))return res.status(200).json({received:true});
   const payment=await db.prepare('SELECT * FROM public.payments WHERE reference=? OR provider_ref=?').get(data.reference,data.reference);

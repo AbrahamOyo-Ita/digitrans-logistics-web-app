@@ -5,6 +5,7 @@ import { requireAuth, requirePermission, notify, audit } from '../auth.js';
 import { parseDateRange, parsePagination, parseSearchQuery } from '../query-filters.js';
 import {formatKobo,nairaToKobo} from '../../shared/money.js';
 import {EARNING_CONSUMED_SQL,earningAvailable,allocateCashOffsets} from '../rider-operations.js';
+import {transfersEnabled,startWithdrawalTransfer,verifyWithdrawalTransfer} from '../payouts.js';
 
 const router=asyncRouter();
 const id=()=>crypto.randomUUID();
@@ -158,6 +159,7 @@ router.post('/finance/withdrawals/:id/status',requireAuth,requirePermission('fin
   const next=String(req.body?.status||''),reason=String(req.body?.reason||'').trim();
   const allowed={requested:['under_review','rejected'],under_review:['approved','rejected'],approved:['processing','rejected'],processing:['paid','failed']};
   if(!(allowed[w.status]||[]).includes(next))return res.status(409).json({error:`Cannot move a withdrawal from ${w.status} to ${next}.`});
+  if(w.status==='processing'&&w.transfer_reference)return res.status(409).json({error:'This withdrawal is being paid through Paystack. Use “Check transfer” to update it.'});
   const payoutReference=String(req.body?.payoutReference||'').trim();
   if(next==='paid'&&(!payoutReference||req.body?.verified!==true))return res.status(400).json({error:'A provider payout reference and independent verification are required.'});
   const update=db.transaction(async () => {
@@ -175,6 +177,24 @@ router.post('/finance/withdrawals/:id/status',requireAuth,requirePermission('fin
   await update();await notify(w.rider_id,'Withdrawal '+next,reason||`Your withdrawal request is ${next}.`,'finance',w.id);
   await audit(req.user,'withdrawal.status_changed','withdrawal',w.id,{status:w.status},{status:next,payoutReference:next==='paid'?payoutReference:null},reason,req.ip);
   res.json({status:next});
+});
+
+router.get('/finance/payouts/config',requireAuth,requirePermission('finance.read'),async(_req,res)=>res.json({paystackTransfers:transfersEnabled()}));
+router.post('/finance/withdrawals/:id/transfer',requireAuth,requirePermission('finance.manage'),async(req,res)=>{
+  try{res.json(await startWithdrawalTransfer(req.params.id,{actor:req.user,ip:req.ip}));}
+  catch(error){res.status(error.status||502).json({error:error.status?error.message:'The payout could not be started.'});}
+});
+router.post('/finance/withdrawals/:id/transfer/verify',requireAuth,requirePermission('finance.manage'),async(req,res)=>{
+  try{res.json(await verifyWithdrawalTransfer(req.params.id));}
+  catch(error){res.status(error.status&&error.status<500?error.status:502).json({error:error.status&&error.status<500?error.message:'Paystack could not confirm this transfer yet.'});}
+});
+router.get('/finance/trial-balance',requireAuth,requirePermission('finance.read'),async(_req,res)=>{
+  const accounts=(await db.prepare('SELECT account,COALESCE(SUM(debit),0) debit,COALESCE(SUM(credit),0) credit FROM financial_journal GROUP BY account ORDER BY account').all())
+    .map(a=>({account:a.account,debit:Number(a.debit),credit:Number(a.credit),balance:Number(a.debit)-Number(a.credit)}));
+  const totals=accounts.reduce((t,a)=>({debit:t.debit+a.debit,credit:t.credit+a.credit}),{debit:0,credit:0});
+  const unbalanced=await db.prepare('SELECT ledger_id,SUM(debit) debit,SUM(credit) credit FROM financial_journal GROUP BY ledger_id HAVING SUM(debit)<>SUM(credit) LIMIT 50').all();
+  const unposted=await db.prepare('SELECT COUNT(*) count FROM financial_ledger l WHERE amount<>0 AND NOT EXISTS (SELECT 1 FROM financial_journal j WHERE j.ledger_id=l.id)').get();
+  res.json({accounts,totals,balanced:totals.debit===totals.credit&&!unbalanced.length,unbalancedEntries:unbalanced,unpostedEntries:Number(unposted.count)});
 });
 
 router.get('/finance/market-expenses',requireAuth,requirePermission('finance.read'),async (req, res) => {

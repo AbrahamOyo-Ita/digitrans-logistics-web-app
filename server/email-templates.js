@@ -59,7 +59,7 @@ const authCopy={
   eyebrow:'Password recovery',title:'A fresh start, secured.',
   body:'We received a request to reset the password for your DigiTrans account. Use the button below to choose a new password.',
   action:'Reset my password',note:'If you did not ask to reset your password, no changes have been made. You can safely ignore this email.',
-  expiry:'This secure link expires after a short time and can only be used once.',
+  expiry:'This secure link expires after 15 minutes and can only be used once.',
   image:'password-reset.jpg',imageAlt:'A secure key and lock, representing a protected password reset.',
  },
 };
@@ -325,6 +325,19 @@ export function createAdminInviteEmailTemplate({name='',email='',role='',actionU
  return {subject,preheader:'Set a private password to activate your DigiTrans administrator account.',html,text};
 }
 
+export function createVendorStaffInviteEmailTemplate({name='',businessName='',role='',actionUrl,hours=24}={}){
+ const href=actionHref(actionUrl),roleLabel={manager:'Manager',dispatcher:'Dispatcher',viewer:'Viewer'}[String(role)]||'Team member';
+ const subject=`${businessName} invited you to DigiTrans Logistics`;
+ const body=`${businessName} has added you to their DigiTrans business account as a ${roleLabel}. Choose your own password to start booking and tracking deliveries for the business.`;
+ const note='If you were not expecting this invitation, do not use or forward the link.';
+ const expiry=`This personal link expires after ${hours} hours and can only be used once.`;
+ const details=[{label:'Business',value:businessName},{label:'Your role',value:roleLabel}];
+ const greeting=greetingFor(name);
+ const text=[greeting,'',body,...details.map(row=>`${row.label}: ${row.value}`),'',`Set my password: ${href}`,'',expiry,'',note,'',`Need help? ${SUPPORT_EMAIL}`].join('\n');
+ const preheader=`Join ${businessName} on DigiTrans Logistics.`;
+ const {html}=renderEmail({subject,preheader,eyebrow:'Team invitation',title:'You’ve been added to the team.',body,action:'Set my password',actionUrl:href,greeting,note,expiry,details,plainText:text});
+ return {subject,preheader,html,text};
+}
 export function createAuthEmailTemplate({kind='verify',name='',actionUrl}={}){
  const copy=authCopy[kind];
  if(!copy)throw new TypeError('Unknown DigiTrans account email type.');

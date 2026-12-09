@@ -571,9 +571,11 @@ export function Badge({ status, children, className = "" }) {
     key === "completed" ||
     key === "successful" ||
     key === "published" ||
-    key === "funded"
+    key === "funded" ||
+    key === "balanced"
       ? "bg-emerald-50 text-emerald-700 ring-emerald-600/10"
       : key.includes("fail") ||
+          key === "unbalanced" ||
           key.includes("reject") ||
           key.includes("cancel") ||
           key === "suspended" ||

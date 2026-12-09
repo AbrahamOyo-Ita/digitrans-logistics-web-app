@@ -22,6 +22,7 @@ const migrationFiles=[
   'supabase/migrations/202612050001_payment_reliability.sql',
   'supabase/migrations/202612090001_market_run_counter_offers.sql',
   'supabase/migrations/202612090002_prd_gap_closure.sql',
+  'supabase/migrations/202612090003_payouts_sms_journal_vendor_staff.sql',
 ];
 
 async function newSchema(){

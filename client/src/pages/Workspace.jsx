@@ -35,7 +35,7 @@ const adminNavigation=[
  {key:'audit',label:'Audit history',any:['audit.read']},
  {key:'team',label:'Admin users',any:['admin.manage'],superAdminOnly:true},
 ];
-function navFor(role,permissions=[]){
+function navFor(role,permissions=[],vendorStaff=null){
  if(ADMIN_ROLE_IDS.includes(role)){
   const grants=new Set(permissions);
   return adminNavigation.filter(item=>(role==='super_admin'||!item.superAdminOnly)&&item.any.some(permission=>role==='super_admin'||grants.has(permission))
@@ -43,7 +43,10 @@ function navFor(role,permissions=[]){
  }
  if(['customer','student'].includes(role))return [{key:'overview',label:'Overview'},{key:'booking',label:'Book a delivery'},{key:'market',label:'Market Runs'},{key:'waybills',label:'Intercity waybills'},{key:'history',label:'Delivery history'},{key:'payments',label:'Payments'},...(role==='student'?[{key:'documents',label:'Student ID'}]:[]),{key:'notifications',label:'Notifications'},{key:'profile',label:'My profile'},{key:'support',label:'Help & support'}];
  if(role==='rider')return [{key:'overview',label:'Rider dashboard'},{key:'jobs',label:'My assignments'},{key:'earnings',label:'Earnings & settlements'},{key:'documents',label:'Verification documents'},{key:'profile',label:'Rider profile'},{key:'notifications',label:'Notifications'},{key:'support',label:'Help & support'}];
- if(role==='vendor')return [{key:'overview',label:'Business overview'},{key:'booking',label:'New delivery request'},{key:'bulk',label:'Bulk deliveries & billing'},{key:'deliveries',label:'Active deliveries'},{key:'history',label:'Delivery history'},{key:'payments',label:'Payments'},{key:'documents',label:'Business documents'},{key:'profile',label:'Business profile'},{key:'notifications',label:'Notifications'},{key:'support',label:'Help & support'}];
+ if(role==='vendor'){
+  const staffRole=vendorStaff?.role||null,hidden=new Set(staffRole==='viewer'?['booking','bulk','documents','team']:staffRole==='dispatcher'?['documents','team']:staffRole?['team']:[]);
+  return [{key:'overview',label:'Business overview'},{key:'booking',label:'New delivery request'},{key:'bulk',label:'Bulk deliveries & billing'},{key:'deliveries',label:'Active deliveries'},{key:'history',label:'Delivery history'},{key:'payments',label:'Payments'},{key:'documents',label:'Business documents'},{key:'team',label:'Team & staff logins'},{key:'profile',label:staffRole?'My profile':'Business profile'},{key:'notifications',label:'Notifications'},{key:'support',label:'Help & support'}].filter(item=>!hidden.has(item.key));
+ }
  if(role==='investor')return [{key:'overview',label:'Investor dashboard'},{key:'opportunities',label:'Opportunities'},{key:'applications',label:'My applications'},{key:'withdrawals',label:'Withdrawals'},{key:'payments',label:'Payments'},{key:'documents',label:'Verification documents'},{key:'profile',label:'Investor profile'},{key:'notifications',label:'Notifications'},{key:'support',label:'Help & support'}];
  return [];
 }
@@ -51,7 +54,7 @@ const pathFor=(role,key,query={})=>workspacePath(role,key,query);
 
 export default function Workspace({user,navigate,onLogout,showToast,locationSearch=window.location.search,onUserChange}){
  const [mobileOpen,setMobileOpen]=useState(false),[notifications,setNotifications]=useState([]),[notificationsOpen,setNotificationsOpen]=useState(false),[unread,setUnread]=useState(0);
- const role=user.role,items=useMemo(()=>navFor(role,user.permissions||[]),[role,user.permissions]);
+ const role=user.role,items=useMemo(()=>navFor(role,user.permissions||[],user.vendor_staff),[role,user.permissions,user.vendor_staff]);
  const prefix=ROLE_PREFIX[role]||'/ops',pathname=window.location.pathname;
  let key=pathname.replace(prefix,'').split('/').filter(Boolean)[0]||'overview';
  if(role==='student'&&pathname.startsWith('/customer'))key=pathname.replace('/customer','').split('/').filter(Boolean)[0]||'overview';

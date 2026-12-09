@@ -5,7 +5,37 @@ import {createDelivery} from './customer.js';
 import {flushTransactionalEmailOutboxBestEffort} from '../email-outbox.js';
 import {formatKobo} from '../../shared/money.js';
 import crypto from 'node:crypto';
+import {inviteVendorStaff,listVendorStaff,updateVendorStaff,VENDOR_STAFF_ROLES,VENDOR_STAFF_INVITE_HOURS} from '../vendor-staff.js';
+import {isEmailConfigured,sendEmail} from '../email.js';
+import {createVendorStaffInviteEmailTemplate} from '../email-templates.js';
+import {logger} from '../logger.js';
 const router=asyncRouter();
+function staffInviteOrigin(req){
+  const configured=String(process.env.APP_URL||'').trim();
+  return configured?new URL(configured).origin:`${req.protocol}://${req.get('host')}`;
+}
+router.get('/vendor/staff',requireAuth,requireRole('vendor'),async(req,res)=>{
+  res.json({staff:await listVendorStaff(req.user.id),roles:VENDOR_STAFF_ROLES});
+});
+router.post('/vendor/staff',requireAuth,requireRole('vendor'),async(req,res)=>{
+  if(process.env.NODE_ENV==='production'&&!isEmailConfigured())return res.status(503).json({error:'Invitation email is not configured yet.'});
+  let result;
+  try{result=await inviteVendorStaff({owner:req.user,email:req.body?.email,fullName:req.body?.fullName,role:String(req.body?.role||''),origin:staffInviteOrigin(req),ip:req.ip});}
+  catch(error){return res.status(error.status||500).json({error:error.status?error.message:'The invitation could not be created.'});}
+  const business=result.member.business_name||'a DigiTrans business';
+  if(!isEmailConfigured())return res.status(201).json({member:result.member,emailSent:false,...(process.env.NODE_ENV!=='production'?{debugInviteUrl:result.link}:{})});
+  try{
+    await sendEmail({to:result.member.email,...createVendorStaffInviteEmailTemplate({name:result.member.full_name,businessName:business,role:result.member.role,actionUrl:result.link,hours:VENDOR_STAFF_INVITE_HOURS}),idempotencyKey:`vendor-staff-${result.member.id}-${crypto.createHash('sha256').update(result.link).digest('hex').slice(0,16)}`});
+    res.status(201).json({member:result.member,emailSent:true,message:`Invitation sent to ${result.member.email}.`});
+  }catch(error){
+    logger.warn('vendor.staff_invite_email_failed',{requestId:req.requestId,status:error?.status||502});
+    res.status(202).json({member:result.member,emailSent:false,message:'The invitation was saved but the email could not be sent. Try “Resend”.'});
+  }
+});
+router.patch('/vendor/staff/:id',requireAuth,requireRole('vendor'),async(req,res)=>{
+  try{res.json({member:await updateVendorStaff({owner:req.user,memberId:req.params.id,role:req.body?.role?String(req.body.role):null,status:req.body?.status==='revoked'?'revoked':null,ip:req.ip})});}
+  catch(error){res.status(error.status||500).json({error:error.status?error.message:'The staff member could not be updated.'});}
+});
 router.get('/vendor/dashboard',requireAuth,requireRole('vendor'),async (req, res) => {
  const vendor=await db.prepare('SELECT * FROM vendors WHERE user_id=?').get(req.user.id);
  const counts=await db.prepare(`SELECT SUM(CASE WHEN status NOT IN ('delivered','cancelled','returned','delivery_failed') THEN 1 ELSE 0 END) active,SUM(CASE WHEN status='delivered' THEN 1 ELSE 0 END) completed,SUM(CASE WHEN status='awaiting_assignment' THEN 1 ELSE 0 END) awaiting FROM deliveries WHERE vendor_id=?`).get(req.user.id);

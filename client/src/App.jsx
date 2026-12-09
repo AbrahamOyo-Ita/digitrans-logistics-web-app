@@ -183,6 +183,7 @@ export default function App({ initialPathname = null, initialSearch = "" }) {
       "/reset-password",
       "/auth/verify",
       "/admin/invite",
+      "/vendor/invite",
     ].includes(cleanPath);
     if (isAuthOrInvite || isWorkspacePath(cleanPath)) {
       applyDocumentHead({
@@ -275,7 +276,7 @@ export default function App({ initialPathname = null, initialSearch = "" }) {
           : path === "/auth/verify"
             ? "verify"
             : "login";
-  const isAdminInvite = path === "/admin/invite";
+  const isAdminInvite = path === "/admin/invite" || path === "/vendor/invite";
   const isAuth = [
     "/login",
     "/register",
@@ -357,7 +358,11 @@ export default function App({ initialPathname = null, initialSearch = "" }) {
           </div>
         }
       >
-        <AdminInvitePage key={`${path}${location.hash}`} navigate={navigate} />
+        <AdminInvitePage
+          key={`${path}${location.hash}`}
+          navigate={navigate}
+          kind={path === "/vendor/invite" ? "vendor" : "admin"}
+        />
       </Suspense>
     );
   } else if (isAuth) {

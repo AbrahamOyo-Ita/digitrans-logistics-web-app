@@ -75,6 +75,7 @@ export async function allocateCashOffsets(riderId){
       const amount=Math.min(c.owed,e.available);
       await db.prepare(`INSERT INTO rider_cash_offsets (cash_collection_id,earnings_id,amount) VALUES (?,?,?)
         ON CONFLICT (cash_collection_id,earnings_id) DO UPDATE SET amount=rider_cash_offsets.amount+excluded.amount`).run(c.id,e.id,amount);
+      await db.prepare('INSERT INTO financial_ledger (id,reference,type,amount,related_id,related_type,description) VALUES (?,?,?,?,?,?,?)').run(crypto.randomUUID(),`LED-OFF-${crypto.randomBytes(8).toString('hex').toUpperCase()}`,'rider_cash_offset',amount,c.id,'rider_cash_collection','Cash fare debited against rider earnings');
       c.owed-=amount;e.available-=amount;applied+=amount;
     }
   }
