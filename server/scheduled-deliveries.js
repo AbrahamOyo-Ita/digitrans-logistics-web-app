@@ -22,7 +22,7 @@ export async function advanceScheduledDeliveries(){
         }
       }
       return changed;
-    });
+    })();
     for(const delivery of advanced){
       try{if(delivery.customer_id)await notify(delivery.customer_id,'Scheduled delivery is in the queue',`Delivery ${delivery.reference} is now ready for dispatch.`,'delivery',delivery.id);}
       catch(error){logger.error('scheduler.notification_failed',{requestId:null,deliveryId:delivery.id,error});}
