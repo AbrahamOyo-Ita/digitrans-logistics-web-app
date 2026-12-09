@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import {asyncRouter} from '../async-router.js';
 import {z} from 'zod';
 import db from '../db.js';
-import {createSession,loginSupabaseUser,registerSupabaseUser,sendSupabaseRecovery,verifySupabaseOtp,resendSupabaseSignup,resetSupabasePassword,changeSupabasePassword,getSessionUser,revokeSession,acceptAdminInvitation} from '../auth.js';
+import {createSession,loginSupabaseUser,registerSupabaseUser,sendSupabaseRecovery,verifySupabaseOtp,resendSupabaseSignup,resetSupabasePassword,changeSupabasePassword,getSessionUser,revokeSession,acceptAdminInvitation,requireAuth,requireRole,revokeAllSessions,audit} from '../auth.js';
 import {isEmailConfigured,sendEmail} from '../email.js';
 import {createAuthEmailTemplate} from '../email-templates.js';
 import {buildUserIdentifierPredicate,normalizePhoneNumber} from '../phone.js';
@@ -11,6 +11,7 @@ import {logger} from '../logger.js';
 import {getSupabaseAdmin,readSupabaseConfig} from '../supabase.js';
 import {PUBLIC_SIGNUP_ROLES} from '../../shared/roles.js';
 import {imageUpload} from '../uploads.js';
+import {mfaStateFor,startTotpEnrollment,verifyTotpCode,resetMfaFactors} from '../mfa.js';
 import {PRIVATE_BUCKETS,uploadPrivateImage,createPrivateSignedUrl,deletePrivateObject} from '../storage.js';
 
 const router=asyncRouter();
@@ -340,14 +341,53 @@ router.post('/login',async(req,res)=>{
   const result=await loginSupabaseUser(identifier,password);
   req.authSession=result.session;
   const session=await createSession(result.user.id,req);setSession(res,session);
-  res.json({user:await publicProfile(result.user.id),sessionExpiresAt:session.expires});
+  const mfa=mfaStateFor(result.user.role,result.session.user,tokenAal(result.session.access_token));
+  res.json({user:{...await publicProfile(result.user.id),mfa},sessionExpiresAt:session.expires});
 });
 
-async function currentUser(req){return await getSessionUser(req.cookies?.session);}
+function tokenAal(token){try{return JSON.parse(Buffer.from(String(token).split('.')[1]||'','base64url').toString('utf8')).aal||null;}catch{return null;}}
+// Administrators who have not completed two-factor authentication may only use
+// /me, the /mfa endpoints and logout until they do.
+async function currentUser(req,{allowPendingMfa=false}={}){
+  const user=await getSessionUser(req.cookies?.session);
+  if(user?.mfa&&user.mfa!=='verified'&&!allowPendingMfa)return null;
+  return user;
+}
 router.get('/me',async(req,res)=>{
-  const user=await currentUser(req);
+  const user=await currentUser(req,{allowPendingMfa:true});
   if(!user)return res.json({user:null});
-  res.json({user:await publicProfile(user.id)});
+  res.json({user:{...await publicProfile(user.id),mfa:user.mfa}});
+});
+
+router.post('/mfa/enroll',async(req,res)=>{
+  const user=await currentUser(req,{allowPendingMfa:true});if(!user)return res.status(401).json({error:'Unauthenticated'});
+  if(!user.mfa)return res.status(403).json({error:'Two-factor authentication is available to administrator accounts.'});
+  if(user.mfa!=='enroll_required')return res.status(409).json({error:'Two-factor authentication is already set up for this account.'});
+  res.json(await startTotpEnrollment({userId:user.id,token:req.cookies?.session}));
+});
+router.post('/mfa/verify',async(req,res)=>{
+  const user=await currentUser(req,{allowPendingMfa:true});if(!user)return res.status(401).json({error:'Unauthenticated'});
+  if(!user.mfa)return res.status(403).json({error:'Two-factor authentication is available to administrator accounts.'});
+  let result;
+  try{result=await verifyTotpCode({userId:user.id,token:req.cookies?.session,factorId:req.body?.factorId,code:req.body?.code});}
+  catch(error){
+    if(error.status===400)await audit({...user,requestId:req.requestId},'auth.mfa_failed','user',user.id,null,null,'Incorrect two-factor code.',req.ip).catch(()=>{});
+    throw error;
+  }
+  const s=result.session;
+  setSession(res,{token:s.access_token,refreshToken:s.refresh_token,expires:s.expires_at?new Date(s.expires_at*1000).toISOString():new Date(Date.now()+Number(s.expires_in||3600)*1000).toISOString()});
+  await audit({...user,requestId:req.requestId},result.enrolled?'auth.mfa_enrolled':'auth.mfa_verified','user',user.id,null,{mfa:'verified'},null,req.ip);
+  res.json({user:{...await publicProfile(user.id),mfa:'verified'},enrolled:result.enrolled});
+});
+// Lost authenticator: a Super Administrator removes the factors and signs the
+// user out everywhere; they set up a new authenticator at their next sign-in.
+router.post('/mfa/reset/:userId',requireAuth,requireRole('super_admin'),async(req,res)=>{
+  const target=await db.prepare('SELECT id,email,role FROM public.users WHERE id=?').get(String(req.params.userId||''));
+  if(!target)return res.status(404).json({error:'Account not found.'});
+  const removed=await resetMfaFactors(target.id);
+  await revokeAllSessions(target.id);
+  await audit(req.user,'auth.mfa_reset','user',target.id,{factors:removed},{factors:0},String(req.body?.reason||'Two-factor reset by Super Administrator').slice(0,500),req.ip);
+  res.json({ok:true,removed});
 });
 router.post('/logout',async(req,res)=>{
   const token=req.cookies?.session;

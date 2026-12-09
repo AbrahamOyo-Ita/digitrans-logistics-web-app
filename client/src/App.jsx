@@ -12,11 +12,13 @@ import {
   getRoleHome,
   isWorkspacePath,
   ROLE_PREFIX,
+  ADMIN_ROLE_IDS,
 } from "../../shared/roles.js";
 
 const AuthPage = lazy(() => import("./pages/AuthPage"));
 const AdminInvitePage = lazy(() => import("./pages/AdminInvitePage"));
 const Workspace = lazy(() => import("./pages/Workspace"));
+const MfaGate = lazy(() => import("./pages/MfaGate"));
 
 const readLocation = () => ({
   pathname:
@@ -283,6 +285,29 @@ export default function App({ initialPathname = null, initialSearch = "" }) {
       <div className="min-h-screen bg-[#f6f8f6]">
         <Loading label="Opening your workspace…" />
       </div>
+    );
+  } else if (workspace && user && ADMIN_ROLE_IDS.includes(user.role) && user.mfa !== "verified") {
+    view = (
+      <Suspense
+        fallback={
+          <div className="min-h-screen bg-[#f6f8f6]">
+            <Loading label="Checking account security…" />
+          </div>
+        }
+      >
+        <MfaGate
+          key={user.id}
+          user={user}
+          onLogout={logout}
+          onVerified={(verifiedUser, enrolled) => {
+            setUser(verifiedUser);
+            showToast({
+              title: enrolled ? "Two-factor authentication is on" : "Verified",
+              message: enrolled ? "You will enter a code from your authenticator app each time you sign in." : "Welcome back to your workspace.",
+            });
+          }}
+        />
+      </Suspense>
     );
   } else if (workspace && user) {
     view = (

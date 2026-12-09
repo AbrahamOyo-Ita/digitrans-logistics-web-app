@@ -58,6 +58,7 @@ const paymentWebhookLimit=distributedRateLimit({name:"payment-webhook",windowMs:
 const authTokenLimit=distributedRateLimit({name:"auth-token",windowMs:15*60*1000,limit:10,message:{error:"Too many attempts. Please wait 15 minutes and try again."}});
 const passwordChangeLimit=distributedRateLimit({name:"password-change",windowMs:15*60*1000,limit:5,message:{error:"Too many password attempts. Please wait 15 minutes and try again."}});
 const uploadLimit=distributedRateLimit({name:"upload",windowMs:60*60*1000,limit:30,message:{error:"Too many uploads. Please try again later."}});
+const mfaLimit=distributedRateLimit({name:"mfa",windowMs:15*60*1000,limit:10,message:{error:"Too many two-factor attempts. Please wait 15 minutes and try again."}});
 const quoteLimit=distributedRateLimit({name:"pricing-quote",windowMs:60*1000,limit:60,message:{error:"Too many price checks. Please wait a minute."}});
 app.use('/api/auth/login',authLimit);
 app.use('/api/auth/register',authLimit);
@@ -65,6 +66,7 @@ app.use('/api/auth/forgot-password',authLimit);
 app.use('/api/auth/resend-verification',authLimit);
 app.use(["/api/auth/reset-password","/api/auth/verify-email","/api/auth/accept-admin-invite"],authTokenLimit);
 app.use("/api/auth/change-password",passwordChangeLimit);
+app.use("/api/auth/mfa",mfaLimit);
 app.use("/api/auth/profile/photo",(req,res,next)=>req.method==="POST"?uploadLimit(req,res,next):next());
 app.use("/api/pricing/quote",quoteLimit);
 app.use('/api/public/contact',publicContactLimit);

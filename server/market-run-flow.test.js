@@ -14,7 +14,7 @@ import {canMoveMarketRun,nextMarketRunStatuses} from '../shared/market-run-flow.
 
 const root=fileURLToPath(new URL('..',import.meta.url));
 const ids={customer:'11111111-1111-4111-8111-111111111111',admin:'66666666-6666-4666-8666-666666666666'};
-const token=id=>`${Buffer.from('{"alg":"HS256"}').toString('base64url')}.${Buffer.from(JSON.stringify({sub:id,exp:Math.floor(Date.now()/1000)+3600,app_metadata:{session_version:'v1'}})).toString('base64url')}.sig`;
+const token=id=>`${Buffer.from('{"alg":"HS256"}').toString('base64url')}.${Buffer.from(JSON.stringify({sub:id,exp:Math.floor(Date.now()/1000)+3600,aal:'aal2',app_metadata:{session_version:'v1'}})).toString('base64url')}.sig`;
 
 test('shared Market Run flow gates procurement and terminal states',()=>{
   assert.equal(canMoveMarketRun('approved','agent_assigned'),true);
@@ -28,7 +28,7 @@ test('Market Run estimate negotiation, locking and payment-gated procurement',as
   const prev={url:process.env.SUPABASE_URL,key:process.env.SUPABASE_SERVICE_ROLE_KEY,fetch:globalThis.fetch};
   process.env.SUPABASE_URL='http://127.0.0.1:54321';process.env.SUPABASE_SERVICE_ROLE_KEY='sb_secret_test_market_run_key_123';resetSupabaseAdminForTests();
   globalThis.fetch=async(url,o={})=>{
-    if(String(url).startsWith('http://127.0.0.1:54321/auth/v1/user')){const tk=String(o?.headers?.Authorization||o?.headers?.authorization||'').replace(/^Bearer\s+/i,'');const p=JSON.parse(Buffer.from(tk.split('.')[1],'base64url'));return new Response(JSON.stringify({id:p.sub,email:`${p.sub}@t.test`,app_metadata:{session_version:'v1'}}),{status:200,headers:{'content-type':'application/json'}});}
+    if(String(url).startsWith('http://127.0.0.1:54321/auth/v1/user')){const tk=String(o?.headers?.Authorization||o?.headers?.authorization||'').replace(/^Bearer\s+/i,'');const p=JSON.parse(Buffer.from(tk.split('.')[1],'base64url'));return new Response(JSON.stringify({id:p.sub,email:`${p.sub}@t.test`,app_metadata:{session_version:'v1'},factors:[{id:'factor-1',factor_type:'totp',status:'verified'}]}),{status:200,headers:{'content-type':'application/json'}});}
     return prev.fetch(url,o);
   };
   const pg=new PGlite();

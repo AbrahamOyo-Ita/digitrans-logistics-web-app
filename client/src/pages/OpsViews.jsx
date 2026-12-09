@@ -1017,6 +1017,7 @@ export function AccountsView({ user, showToast, locationSearch = "" }) {
       {selected && (
         <AccountStatus
           user={selected}
+          canResetMfa={user?.role === "super_admin" && ADMIN_ROLE_IDS.includes(selected.role)}
           done={() => {
             setSelected(null);
             reload();
@@ -1028,11 +1029,34 @@ export function AccountsView({ user, showToast, locationSearch = "" }) {
     </>
   );
 }
-function AccountStatus({ user, onClose, done, showToast }) {
+function AccountStatus({ user, onClose, done, showToast, canResetMfa = false }) {
   const [status, setStatus] = useState(user.status),
     [reason, setReason] = useState(""),
     [busy, setBusy] = useState(false),
-    [error, setError] = useState("");
+    [error, setError] = useState(""),
+    [mfaConfirm, setMfaConfirm] = useState(false),
+    [mfaBusy, setMfaBusy] = useState(false);
+  const resetMfa = async () => {
+    if (!mfaConfirm) return setMfaConfirm(true);
+    setMfaBusy(true);
+    setError("");
+    try {
+      await api(`/auth/mfa/reset/${user.id}`, {
+        method: "POST",
+        body: { reason: reason || "Lost authenticator device" },
+      });
+      showToast?.({
+        title: "Two-factor authentication reset",
+        message: `${user.full_name} is signed out and will set up a new authenticator at next sign-in.`,
+      });
+      done();
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setMfaBusy(false);
+      setMfaConfirm(false);
+    }
+  };
   const submit = async (e) => {
     e.preventDefault();
     setBusy(true);
@@ -1083,6 +1107,25 @@ function AccountStatus({ user, onClose, done, showToast }) {
           Update status
         </Button>
       </form>
+      {canResetMfa && (
+        <div className="mt-5 border-t border-slate-100 pt-5">
+          <p className="text-xs font-bold text-ink">Two-factor authentication</p>
+          <p className="mt-1 text-[10px] leading-5 text-slate-500">
+            Use this only if the administrator has lost their authenticator
+            device. It signs them out everywhere and they must set up a new
+            authenticator at their next sign-in. This action is logged.
+          </p>
+          <Button
+            variant={mfaConfirm ? "danger" : "outline"}
+            size="sm"
+            className="mt-3"
+            loading={mfaBusy}
+            onClick={resetMfa}
+          >
+            {mfaConfirm ? "Confirm reset" : "Reset two-factor authentication"}
+          </Button>
+        </div>
+      )}
     </Modal>
   );
 }

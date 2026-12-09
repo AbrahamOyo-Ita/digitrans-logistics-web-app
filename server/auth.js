@@ -5,6 +5,7 @@ import {getSessionCookieOptions} from './config.js';
 import {buildUserIdentifierPredicate} from './phone.js';
 import {APP_ROLES,ADMIN_ROLE_IDS} from '../shared/roles.js';
 import {auditJson,auditText,AUDIT_CHAIN_GENESIS,calculateAuditHash} from './audit.js';
+import {mfaStateFor} from './mfa.js';
 
 export const ADMIN_ROLES=ADMIN_ROLE_IDS;
 const ROLE_SET=new Set(APP_ROLES);
@@ -78,6 +79,8 @@ export async function getSessionUser(token){
     if(tokenVersion!==currentVersion)return null;
     const user=await loadAppUser(data.user.id);
     if(!user||user.status!=='active')return null;
+    // Administrators must complete TOTP two-factor authentication (aal2).
+    user.mfa=mfaStateFor(user.role,data.user,payload.aal);
     return user;
   }catch{return null;}
 }
@@ -120,6 +123,7 @@ export async function requireAuth(req,res,next){
   try{
     const user=await getSessionUser(req.cookies?.session);
     if(!user)return res.status(401).json({error:'Unauthenticated'});
+    if(user.mfa&&user.mfa!=='verified')return res.status(403).json({error:'Two-factor authentication is required.',mfa:user.mfa});
     req.user={...user,requestId:req.requestId||null,userAgent:String(req.get?.('user-agent')||'').slice(0,300)};next();
   }catch(error){next(error);}
 }

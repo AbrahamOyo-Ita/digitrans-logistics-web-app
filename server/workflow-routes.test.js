@@ -32,11 +32,12 @@ const migrationFiles=[
   'supabase/seed.sql',
 ];
 
-function makeToken(userId){
+function makeToken(userId,aal='aal2'){
   const header=Buffer.from(JSON.stringify({alg:'HS256',typ:'JWT'})).toString('base64url');
   const payload=Buffer.from(JSON.stringify({
     sub:userId,
     exp:Math.floor(Date.now()/1000)+3600,
+    aal,
     app_metadata:{session_version:'v1'},
   })).toString('base64url');
   return `${header}.${payload}.sig`;
@@ -98,9 +99,9 @@ async function setupPgliteApp(){
   return {pg,app,server,baseUrl};
 }
 
-async function apiCall(baseUrl,pathname,{method='GET',userId='',body}={}){
+async function apiCall(baseUrl,pathname,{method='GET',userId='',body,aal='aal2'}={}){
   const headers={};
-  if(userId)headers.Cookie=`session=${makeToken(userId)}`;
+  if(userId)headers.Cookie=`session=${makeToken(userId,aal)}`;
   if(body!==undefined)headers['Content-Type']='application/json';
   const res=await fetch(`${baseUrl}${pathname}`,{
     method,
@@ -132,6 +133,7 @@ test('workflow routes filter safely, scope /ops/attention by permissions, and en
         id:payload.sub,
         email:`${payload.sub}@digitrans.test`,
         app_metadata:{session_version:'v1'},
+        factors:[{id:'factor-1',factor_type:'totp',status:'verified'}],
       }),{status:200,headers:{'content-type':'application/json'}});
     }
     return originalFetch(url,options);
@@ -306,6 +308,12 @@ test('workflow routes filter safely, scope /ops/attention by permissions, and en
     body:{category:'delivery',relatedId:'DEL-A2',description:'Trying to reference another customer delivery.'},
   });
   assert.equal(forbiddenCrossRef.status,404,'unrelated user cannot attach another customer delivery');
+
+  const opsWithoutSecondFactor=await apiCall(baseUrl,'/api/support?search=wb-1',{userId:ids.opsOfficer,aal:'aal1'});
+  assert.equal(opsWithoutSecondFactor.status,403,'administrators must complete two-factor authentication');
+  assert.equal(opsWithoutSecondFactor.data.mfa,'challenge_required');
+  const customerAal1=await apiCall(baseUrl,`/api/support/${waybillCreate.data.id}`,{userId:ids.customerA,aal:'aal1'});
+  assert.equal(customerAal1.status,200,'customers are not asked for a second factor');
 
   const supportListAsOps=await apiCall(baseUrl,'/api/support?search=wb-1',{userId:ids.opsOfficer});
   assert.equal(supportListAsOps.status,200);
