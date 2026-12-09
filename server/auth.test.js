@@ -122,7 +122,7 @@ test('admin invitation acceptance verifies the one-time token and atomically act
   assert.equal(state.queries[0].values[0],state.invite.id);
   assert.equal(state.queries[0].values[1],'admin@example.test');
   assert.equal(state.queries[0].values[2],crypto.createHash('sha256').update(token).digest('hex'));
-  assert.deepEqual(state.otpCalls,[{email:'admin@example.test',token_hash:token,type:'recovery'}]);
+  assert.deepEqual(state.otpCalls,[{token_hash:token,type:'recovery'}]);
   assert.equal(state.runs.length,4,'activation, token consumption, sibling revocation, and invite acceptance are written in one transaction');
   assert.equal(state.adminUpdates.length,1);
   assert.equal(state.adminUpdates[0].updates.password,'AdminPassword1!');

@@ -30,6 +30,8 @@ export function fakeGotrue(){
       return json({...view(user),action_link:'x',email_otp:'123456',hashed_token:hashed,redirect_to:'',verification_type:'recovery'});
     }
     if(p==='/verify'){
+      // Real GoTrue: a token_hash must come alone with its type.
+      if(body.token_hash&&(body.email||body.phone))return json({code:400,error_code:'validation_failed',msg:'Only the token_hash and type should be provided'},400);
       const user=[...users.values()].find(x=>recovery.get(x.id)===body.token_hash);
       if(!user)return json({code:403,error_code:'otp_expired',msg:'Token has expired or is invalid'},403);
       recovery.delete(user.id);return json(session(user));

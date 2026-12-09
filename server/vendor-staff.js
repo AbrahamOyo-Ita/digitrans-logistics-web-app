@@ -128,7 +128,7 @@ export async function acceptVendorStaffInvite({memberId,email,token,password},{i
   const member=await db.prepare("SELECT * FROM public.vendor_members WHERE id=? AND email=? AND token_digest=? AND status='invited' AND token_expires_at>now()").get(String(memberId),address,digest(hashed));
   if(!member)throw invalid();
   let verification;
-  try{verification=await createSupabaseUserClient().auth.verifyOtp({email:address,token_hash:hashed,type:'recovery'});}catch{throw invalid();}
+  try{verification=await createSupabaseUserClient().auth.verifyOtp({token_hash:hashed,type:'recovery'});}catch{throw invalid();}
   if(verification.error||verification.data?.user?.id!==member.user_id)throw invalid();
   const admin=getSupabaseAdmin(),lookup=await admin.auth.admin.getUserById(member.user_id);
   if(lookup.error||!lookup.data?.user)throw invalid();

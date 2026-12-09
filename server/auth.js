@@ -294,7 +294,8 @@ export async function acceptAdminInvitation({invitationId,email,token,password,i
   const invalid=()=>Object.assign(new Error('This invitation is invalid, expired, or already used. Ask a DigiTrans Super Administrator to resend it.'),{status:400});
   if(!invite)throw invalid();
   let verification;
-  try{verification=await createUserClient().auth.verifyOtp({email:address,token_hash:hashedToken,type:'recovery'});}
+  // Supabase rejects token_hash verification that also carries an email ("Only the token_hash and type should be provided").
+  try{verification=await createUserClient().auth.verifyOtp({token_hash:hashedToken,type:'recovery'});}
   catch{throw invalid();}
   if(verification.error||!verification.data?.user||verification.data.user.id!==invite.auth_user_id)throw invalid();
   const admin=getAdminClient(),lookup=await admin.auth.admin.getUserById(invite.auth_user_id);
