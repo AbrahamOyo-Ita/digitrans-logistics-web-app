@@ -61,6 +61,7 @@ test('payouts, SMS, journal, 15-minute reset links and vendor staff work end to 
       const p=u.replace('https://api.paystack.co',''),body=o.body?JSON.parse(o.body):null;paystack.push({p,method:o.method||'GET',body});
       if(p==='/transferrecipient')return ok({recipient_code:'RCP_test1'});
       if(p==='/transfer')return ok({transfer_code:'TRF_test1',reference:body.reference,status:transferStatus});
+      if(p==='/refund')return ok({id:777,status:'pending',amount:body.amount,currency:'NGN',transaction:{reference:body.transaction}});
       if(p.startsWith('/transfer/verify/'))return ok({status:'success',reference:decodeURIComponent(p.split('/').pop())});
     }
     return realFetch(url,o);
@@ -157,6 +158,27 @@ test('payouts, SMS, journal, 15-minute reset links and vendor staff work end to 
   assert.equal(acct.rider_payable,-150000,'the paid-then-reversed transfer nets to zero; the earning leaves ₦1,500 owed to the rider (a credit)');
   assert.equal(acct.cash_paystack,200000,'the reversed transfer returned to the Paystack balance');
   await assert.rejects(pg.query("UPDATE financial_journal SET debit=debit+1 WHERE id=(SELECT min(id) FROM financial_journal)"),'the journal is append-only');
+
+  // ---- Payment detail and dashboard refunds.
+  const customer=await person({role:'customer',email:'buyer@example.test',phone:'+2348035550000'});
+  const stranger=await person({role:'customer',email:'stranger@example.test'});
+  await pg.query(`INSERT INTO deliveries(id,reference,pickup_address,dropoff_address,recipient_name,recipient_phone,status,fee,customer_id) VALUES('del-2','DT-2','Marian Rd','Unical','R','0803','cancelled',100000,$1)`,[customer.id]);
+  await pg.query(`INSERT INTO payments(id,reference,user_id,delivery_id,amount,provider,provider_ref,status) VALUES('pay-1','PAY-REF-1',$1,'del-2',100000,'paystack','PAY-REF-1','successful')`,[customer.id]);
+  const detail=await call(finance,'/payments/pay-1');
+  assert.equal(detail.status,200,JSON.stringify(detail.data));
+  assert.deepEqual([detail.data.payment.purpose.type,detail.data.payment.purpose.reference,detail.data.payment.refundable,detail.data.payment.canRefund],['delivery','DT-2',100000,true]);
+  assert.equal(detail.data.payment.payer.email,'buyer@example.test');
+  const own=await call(customer,'/payments/PAY-REF-1');
+  assert.equal(own.status,200,'customers open their own payment by reference');assert.equal(own.data.payment.canRefund,false,'customers cannot refund');
+  assert.equal((await call(stranger,'/payments/pay-1')).status,404,'other customers cannot see it');
+  assert.equal((await call(customer,'/payments/pay-1/refund',{body:{amount:100}})).status,403);
+  const partial=await call(finance,'/payments/pay-1/refund',{body:{amount:400,reason:'Overcharged / price correction'}});
+  assert.equal(partial.status,201,JSON.stringify(partial.data));
+  assert.equal(paystack.find(c=>c.p==='/refund').body.amount,40000);
+  const after=(await call(finance,'/payments/pay-1')).data.payment;
+  assert.deepEqual([after.refundInFlight,after.refundable,after.refunds.length],[40000,60000,1]);
+  assert.equal((await call(finance,'/payments/pay-1/refund',{body:{amount:700,reason:'x'}})).status,409,'cannot refund more than remains');
+  assert.ok(await q1("SELECT 1 FROM notifications WHERE user_id=$1 AND title='Refund on its way'",[customer.id]),'the customer is told');
 
   // ---- 15-minute, single-use password reset links.
   const resetToken='tok-'+crypto.randomBytes(8).toString('hex'),digest=v=>crypto.createHash('sha256').update(v).digest('hex');

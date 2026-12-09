@@ -1,7 +1,8 @@
 import {asyncRouter} from '../async-router.js';
 import crypto from 'crypto';
 import db from '../db.js';
-import { requireAuth, requireRole, requirePermission, userHasPermission, audit } from '../auth.js';
+import { requireAuth, requireRole, requirePermission, userHasPermission, audit, notify } from '../auth.js';
+import {formatKobo} from '../../shared/money.js';
 import {initializePaystackPayment,settleVerifiedPayment,verifyPaystackPayment,verifyPaystackWebhook,paymentsAvailable,reference} from '../payments.js';
 import {applyFailedPaystackPayment} from '../payment-rpc.js';
 import {reserveRefund,updateRefundFromProvider,applyRefundWebhook,reconcileRefund} from '../refunds.js';
@@ -107,6 +108,27 @@ router.get('/payments',requireAuth,async (req, res) => {
   res.json({payments:rows,page,pages:Math.ceil(total/limit),total,countOnPage:rows.length});
 });
 
+// One payment with what it paid for, the payer, its refunds and how much can still be refunded.
+router.get('/payments/:id',requireAuth,async(req,res)=>{
+  const canReadAll=await userHasPermission(req.user,'finance.read');
+  const payment=await db.prepare(`SELECT id,reference,provider_ref,user_id,delivery_id,waybill_id,market_run_id,investment_id,investment_application_id,amount,provider,status,created_at,updated_at
+    FROM public.payments WHERE (id=? OR reference=?) AND (? = 1 OR user_id = ?)`).get(req.params.id,req.params.id,canReadAll?1:0,req.user.id);
+  if(!payment)return res.status(404).json({error:'Payment not found.'});
+  const purpose=payment.delivery_id?{type:'delivery',label:'Delivery',...await db.prepare('SELECT id,reference,pickup_address,dropoff_address,recipient_name,status FROM public.deliveries WHERE id=?').get(payment.delivery_id)}
+    :payment.market_run_id?{type:'market_run',label:'Market Run',...await db.prepare('SELECT id,reference,delivery_location,status FROM public.market_runs WHERE id=?').get(payment.market_run_id)}
+    :payment.waybill_id?{type:'waybill',label:'Intercity waybill',...await db.prepare('SELECT id,reference,waybill_number,status FROM public.waybills WHERE id=?').get(payment.waybill_id)}
+    :payment.investment_application_id||payment.investment_id?{type:'investment',label:'Investment funding',id:payment.investment_application_id||payment.investment_id}
+    :{type:'other',label:'Payment'};
+  const payer=payment.user_id?await db.prepare('SELECT p.full_name,u.email,u.phone,u.role FROM public.users u LEFT JOIN public.profiles p ON p.user_id=u.id WHERE u.id=?').get(payment.user_id):null;
+  const refunds=await db.prepare('SELECT id,reference,amount,reason,status,created_at FROM public.refunds WHERE payment_id=? ORDER BY created_at DESC').all(payment.id);
+  const sum=list=>refunds.filter(r=>list.includes(r.status)).reduce((t,r)=>t+Number(r.amount),0);
+  const refunded=sum(['processed','successful']),inFlight=sum(['requested','pending','processing']);
+  const refundable=payment.status==='successful'&&payment.provider==='paystack'?Math.max(0,Number(payment.amount)-refunded-inFlight):0;
+  const canRefund=refundable>0&&await userHasPermission(req.user,'finance.manage');
+  delete payment.user_id;
+  res.json({payment:{...payment,purpose,payer,refunds,refunded,refundInFlight:inFlight,refundable,canRefund}});
+});
+
 router.post('/payments/:id/refund',requireAuth,requirePermission('finance.manage'),async(req,res)=>{
   const payment=await db.prepare("SELECT * FROM public.payments WHERE id=? AND provider='paystack'").get(req.params.id);
   if(!payment)return res.status(404).json({error:'Payment not found.'});
@@ -131,6 +153,7 @@ router.post('/payments/:id/refund',requireAuth,requirePermission('finance.manage
     return res.status(503).json({error:'Paystack accepted the refund, but DigiTrans needs to reconcile it. Do not submit it again.',refundId:reservation.id});
   }
   await audit(req.user,'payment.refund_requested','payment',payment.id,{status:payment.status},{status:outcome.status,amount:requested,refundId:reservation.id},String(req.body?.reason||'Paystack refund'),req.ip);
+  if(payment.user_id)await notify(payment.user_id,'Refund on its way',`A refund of ${formatKobo(requested)} for payment ${payment.reference} has been sent to Paystack. Banks usually credit it within 3–10 working days.`,'payment',payment.id).catch(()=>{});
   res.status(201).json({paymentId:payment.id,refundId:reservation.id,amount:requested,status:outcome.status});
 });
 
