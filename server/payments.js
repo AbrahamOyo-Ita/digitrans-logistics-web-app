@@ -1,6 +1,9 @@
 import crypto from 'node:crypto';
 import db from './db.js';
 import {applyFailedPaystackPayment,applyVerifiedPaystackPayment} from './payment-rpc.js';
+import {notifyPermissionUsers} from './support-notifications.js';
+import {formatKobo} from '../shared/money.js';
+import {logger} from './logger.js';
 
 export function reference(prefix='PAY'){return `${prefix}-${new Date().toISOString().slice(0,10).replaceAll('-','')}-${crypto.randomBytes(8).toString('hex').toUpperCase()}`;}
 
@@ -38,7 +41,27 @@ export async function paystackRequest(path,{method='GET',body}={}){
 
 export async function settleVerifiedPayment(payment,providerData,actor=null,rawPayload){
   if(!payment?.id||!providerData)throw Object.assign(new Error('Payment details are required.'),{status:400});
-  return applyVerifiedPaystackPayment({paymentId:payment.id,providerData,rawPayload,actor});
+  const outcome=await applyVerifiedPaystackPayment({paymentId:payment.id,providerData,rawPayload,actor});
+  // Tell staff once, on the first settlement only (Paystack retries webhooks).
+  // Best effort: the payment is already committed, so a notification failure
+  // must never turn a successful settlement into an error.
+  if(outcome&&outcome.duplicate===false)await notifyStaffOfPayment(payment.id,outcome.status).catch(error=>logger.warn('payments.staff_notify_failed',{error}));
+  return outcome;
+}
+
+async function notifyStaffOfPayment(paymentId,status){
+  const p=await db.prepare(`SELECT p.reference,p.amount,p.delivery_id,p.waybill_id,p.market_run_id,p.investment_application_id,
+    d.reference delivery_ref,w.reference waybill_ref,m.reference market_ref,a.reference application_ref
+    FROM payments p LEFT JOIN deliveries d ON d.id=p.delivery_id LEFT JOIN waybills w ON w.id=p.waybill_id
+    LEFT JOIN market_runs m ON m.id=p.market_run_id LEFT JOIN investment_applications a ON a.id=p.investment_application_id
+    WHERE p.id=?`).get(paymentId);
+  if(!p)return;
+  const subject=p.market_ref?`Market Run ${p.market_ref}`:p.delivery_ref?`delivery ${p.delivery_ref}`:p.waybill_ref?`waybill ${p.waybill_ref}`:p.application_ref?`investment ${p.application_ref}`:'a service';
+  const review=status==='under_review';
+  const title=review?'Payment needs review':'Payment received';
+  const message=`${formatKobo(p.amount)} ${review?'received and held for review':'confirmed'} for ${subject} (${p.reference}).`;
+  await notifyPermissionUsers('finance.read',title,message,'payment',paymentId);
+  if(p.market_run_id&&!review)await notifyPermissionUsers('market_runs.manage','Market Run paid · ready to shop',`${p.market_ref} is paid (${formatKobo(p.amount)}). Assign an agent and start shopping.`,'market_run',p.market_run_id);
 }
 
 export async function initializePaystackPayment({payment,email,callbackUrl}){
