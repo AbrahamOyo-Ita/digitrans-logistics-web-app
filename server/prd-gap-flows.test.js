@@ -136,6 +136,10 @@ test('PRD flows: Market Run reconciliation, dispatch window, pickup proof, deliv
   // ---- Delivery: 120-second accept window, pickup photo, delivery code, 25% commission, cash on delivery.
   const booking=await call('customer','/deliveries',{pickupAddress:'14 Marian Road',dropoffAddress:'Unical Malabor',recipientName:'Edem E',recipientPhone:'08031112222',packageCategory:'documents',packageDescription:'Envelope',prohibitedAccepted:'true',pickupZone:'Calabar Municipal',dropoffZone:'Calabar Municipal'});
   assert.equal(booking.status,201,JSON.stringify(booking.data));
+  // The simplified form: route, recipient, parcel type, policy. No description, value or vehicle.
+  const minimal=await call('customer','/deliveries',{pickupAddress:'2 Ndidem Usang',dropoffAddress:'Watt Market',recipientName:'Ada O',recipientPhone:'08030002222',packageCategory:'Food/Groceries',prohibitedAccepted:'true',pickupZone:'Calabar Municipal',dropoffZone:'Calabar Municipal'});
+  assert.equal(minimal.status,201,JSON.stringify(minimal.data));
+  assert.equal((await q1('SELECT package_desc FROM deliveries WHERE id=$1',[minimal.data.id])).package_desc,'Food/Groceries');
   const dId=booking.data.id,fee=Number(booking.data.fee);
   const custDetail=(await call('customer',`/deliveries/${dId}`)).data.delivery;
   assert.match(custDetail.delivery_code,/^\d{4}$/,'the customer sees their delivery code');

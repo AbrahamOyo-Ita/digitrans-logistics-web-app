@@ -33,8 +33,8 @@ export async function createDelivery({ userId, role, body, actor, channel='app',
   if (timing === 'scheduled' && (!scheduledAt || !Number.isFinite(scheduledMs) || scheduledMs < Date.now()+2*60*60*1000 || scheduledMs > Date.now()+7*24*60*60*1000)) throw Object.assign(new Error('Choose a delivery time between 2 hours and 7 days from now.'),{status:400});
   if (String(body.prohibitedAccepted) !== 'true') throw Object.assign(new Error('Confirm the prohibited items and packaging policy.'),{status:400});
   const category = String(body.packageCategory || 'general').slice(0,80);
-  const description = String(body.packageDescription || '').trim().slice(0,500);
-  if (!description) throw Object.assign(new Error('Describe the parcel.'),{status:400});
+  // The parcel type is enough to book; a free-text description is optional.
+  const description = (String(body.packageDescription || '').trim() || category).slice(0,500);
   let recipientValue;
   try{recipientValue=nairaToKobo(body.declaredValue||0,{allowZero:true});}catch{throw Object.assign(new Error('Enter a valid declared value.'),{status:400});}
   if(recipientValue>10000000000)throw Object.assign(new Error('Enter a valid declared value.'),{status:400});
