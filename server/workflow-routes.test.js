@@ -312,9 +312,11 @@ test('workflow routes filter safely, scope /ops/attention by permissions, and en
   });
   assert.equal(forbiddenCrossRef.status,404,'unrelated user cannot attach another customer delivery');
 
-  const opsWithoutSecondFactor=await apiCall(baseUrl,'/api/support?search=wb-1',{userId:ids.opsOfficer,aal:'aal1'});
-  assert.equal(opsWithoutSecondFactor.status,403,'administrators must complete two-factor authentication');
-  assert.equal(opsWithoutSecondFactor.data.mfa,'challenge_required');
+  const superWithoutSecondFactor=await apiCall(baseUrl,'/api/support?search=wb-1',{userId:ids.superAdmin,aal:'aal1'});
+  assert.equal(superWithoutSecondFactor.status,403,'Super Administrators must complete two-factor authentication');
+  assert.equal(superWithoutSecondFactor.data.mfa,'challenge_required');
+  const opsPasswordOnly=await apiCall(baseUrl,'/api/support?search=wb-1',{userId:ids.opsOfficer,aal:'aal1'});
+  assert.equal(opsPasswordOnly.status,200,'operations officers sign in with a password only');
   const customerAal1=await apiCall(baseUrl,`/api/support/${waybillCreate.data.id}`,{userId:ids.customerA,aal:'aal1'});
   assert.equal(customerAal1.status,200,'customers are not asked for a second factor');
 

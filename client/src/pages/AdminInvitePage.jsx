@@ -14,10 +14,10 @@ const COPY={
  vendor:{title:'Join your business team',endpoint:'/auth/accept-vendor-invite',min:8,eyebrow:'Business team invitation',headline:'Book and track deliveries for your team.',lead:'You have been added to a DigiTrans business account. Create your own password; the business owner controls what your role can do.',mobile:'Join your business team',ready:'Your staff login is ready. Sign in to open the business workspace.',intro:'Create a password that only you know. The business owner never sees it.',incomplete:'This invitation link is incomplete. Ask the business owner to resend it.',contact:'contact the business owner',footer:'Secure team invitation'},
 };
 
-export default function AdminInvitePage({navigate,kind='admin'}){
+export default function AdminInvitePage({navigate,kind='admin',onAuthenticated}){
  const copy=COPY[kind]||COPY.admin;
  const [invite,setInvite]=useState(inviteFromHash),[password,setPassword]=useState(''),[confirmPassword,setConfirmPassword]=useState('');
- const [busy,setBusy]=useState(false),[error,setError]=useState(''),[success,setSuccess]=useState(false);
+ const [busy,setBusy]=useState(false),[error,setError]=useState(''),[success,setSuccess]=useState(false),[alreadySetUp,setAlreadySetUp]=useState(false);
  useEffect(()=>{
   document.title=`${copy.title} · DigiTrans Logistics`;
   if(window.location.hash)window.history.replaceState({},'',`${window.location.pathname}${window.location.search}`);
@@ -29,9 +29,15 @@ export default function AdminInvitePage({navigate,kind='admin'}){
   if(password!==confirmPassword){setError('The passwords do not match.');return;}
   setBusy(true);
   try{
-   await api(copy.endpoint,{method:'POST',body:{...invite,memberId:invite.invitationId,password,confirmPassword}});
-   setInvite(value=>({...value,token:''}));setPassword('');setConfirmPassword('');setSuccess(true);
-  }catch(err){setError(err.message||'We could not complete this invitation.');}
+   const result=await api(copy.endpoint,{method:'POST',body:{...invite,memberId:invite.invitationId,password,confirmPassword}});
+   setInvite(value=>({...value,token:''}));setPassword('');setConfirmPassword('');
+   // The server signs the invitee in, so go straight to the workspace.
+   if(result?.user&&onAuthenticated){onAuthenticated(result.user,'/workspace');return;}
+   setSuccess(true);
+  }catch(err){
+   if(kind==='admin'&&err?.status===409){setAlreadySetUp(true);setSuccess(true);return;}
+   setError(err.message||'We could not complete this invitation.');
+  }
   finally{setBusy(false);}
  };
  const role=invite.role;
@@ -50,8 +56,8 @@ export default function AdminInvitePage({navigate,kind='admin'}){
      <div className="rounded-[26px] border border-white bg-white/95 p-6 shadow-[0_28px_90px_rgba(17,48,53,.14)] sm:p-9">
       <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-brand-50 text-brand-800"><Icon name={success?'check':'key'} size={22}/></div>
       <p className="mt-5 text-[10px] font-bold uppercase tracking-[.17em] text-brand-700">{success?'Invitation complete':'You’ve been invited'}</p>
-      <h2 className="mt-2 font-display text-2xl font-bold tracking-tight text-ink">{success?'Your password is set.':'Choose a personal password.'}</h2>
-      <p className="mt-2 text-sm leading-6 text-slate-500">{success?copy.ready:copy.intro}</p>
+      <h2 className="mt-2 font-display text-2xl font-bold tracking-tight text-ink">{alreadySetUp?'You’re already set up.':success?'Your password is set.':'Choose a personal password.'}</h2>
+      <p className="mt-2 text-sm leading-6 text-slate-500">{alreadySetUp?'This invite has been used. Sign in with your email and the password you created.':success?copy.ready:copy.intro}</p>
       {invite.email&&<div className="mt-5 grid gap-3 rounded-2xl bg-slate-50 p-4 sm:grid-cols-2"><div><p className="text-[9px] font-bold uppercase tracking-widest text-slate-400">Invited email</p><p className="mt-1 break-all text-xs font-semibold text-ink">{invite.email}</p></div>{kind==='admin'&&role&&<div><p className="text-[9px] font-bold uppercase tracking-widest text-slate-400">Position</p><p className="mt-1 text-xs font-semibold text-ink">{ADMIN_ROLE_LABELS[role]||role.replaceAll('_',' ')}</p></div>}{kind==='vendor'&&invite.business&&<div><p className="text-[9px] font-bold uppercase tracking-widest text-slate-400">Business</p><p className="mt-1 text-xs font-semibold text-ink">{invite.business}</p></div>}</div>}
       {error&&<div role="alert" className="mt-5 flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs leading-5 text-rose-800"><Icon name="alert" size={15}/><span>{error}</span></div>}
       {success?<Button className="mt-6 w-full" onClick={()=>navigate('/login')}>Continue to sign in<Icon name="arrow" size={15}/></Button>:<form onSubmit={submit} className="mt-6 space-y-4">

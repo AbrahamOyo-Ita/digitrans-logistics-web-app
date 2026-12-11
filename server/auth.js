@@ -292,7 +292,12 @@ export async function acceptAdminInvitation({invitationId,email,token,password,i
     WHERE i.id=? AND lower(i.email)=? AND t.token_digest=? AND t.used_at IS NULL AND t.revoked_at IS NULL
       AND t.expires_at>now() AND i.status IN ('pending','delivery_failed')`).get(id,address,tokenDigest);
   const invalid=()=>Object.assign(new Error('This invitation is invalid, expired, or already used. Ask a DigiTrans Super Administrator to resend it.'),{status:400});
-  if(!invite)throw invalid();
+  if(!invite){
+    // Opening the email link again after setting a password is common; say so plainly.
+    const accepted=await database.prepare("SELECT 1 FROM public.admin_invitations WHERE id=? AND lower(email)=? AND status='accepted'").get(id,address);
+    if(accepted)throw Object.assign(new Error('Your account is already set up. Sign in with your email and the password you created.'),{status:409,code:'invite_already_accepted'});
+    throw invalid();
+  }
   let verification;
   // Supabase rejects token_hash verification that also carries an email ("Only the token_hash and type should be provided").
   try{verification=await createUserClient().auth.verifyOtp({token_hash:hashedToken,type:'recovery'});}

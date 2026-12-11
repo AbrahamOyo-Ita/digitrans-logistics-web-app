@@ -5,14 +5,19 @@ import {mfaStateFor,qrImageSource,startTotpEnrollment,verifyTotpCode,resetMfaFac
 const verified={id:'f1',factor_type:'totp',status:'verified'};
 const unverified={id:'f0',factor_type:'totp',status:'unverified'};
 
-test('two-factor state applies only to administrator roles and trusts the aal claim',()=>{
+test('two-factor state applies only to Super Administrators and Finance Officers and trusts the aal claim',()=>{
   assert.equal(mfaStateFor('customer',{factors:[verified]},'aal1'),null);
   assert.equal(mfaStateFor('rider',{},'aal1'),null);
   assert.equal(mfaStateFor('super_admin',{factors:[]},'aal1',{}),'enroll_required');
   assert.equal(mfaStateFor('finance_officer',{factors:[unverified]},'aal1',{}),'enroll_required');
-  assert.equal(mfaStateFor('ops_officer',{factors:[verified]},'aal1'),'challenge_required');
-  assert.equal(mfaStateFor('ops_officer',{factors:[verified]},undefined),'challenge_required');
-  assert.equal(mfaStateFor('ops_officer',{factors:[verified]},'aal2'),'verified');
+  assert.equal(mfaStateFor('finance_officer',{factors:[verified]},'aal1'),'challenge_required');
+  assert.equal(mfaStateFor('super_admin',{factors:[verified]},undefined),'challenge_required');
+  assert.equal(mfaStateFor('super_admin',{factors:[verified]},'aal2'),'verified');
+  // Other staff positions sign in with their password, even if they enrolled earlier.
+  for(const role of ['ops_officer','rider_manager','vendor_manager','investment_manager']){
+    assert.equal(mfaStateFor(role,{factors:[]},'aal1',{}),null,role);
+    assert.equal(mfaStateFor(role,{factors:[verified]},'aal1',{}),null,role);
+  }
 });
 
 test('the recovery switch never skips the challenge for an enrolled administrator',()=>{

@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { api } from '../lib/api';
 import { Button } from '../components/UI';
 
-// Administrators must complete authenticator-app two-factor authentication
+// Super Administrators and Finance Officers must complete authenticator-app two-factor authentication
 // before the workspace loads. The server enforces this on every API call; this
 // screen only guides the person through setup or the sign-in code.
 export default function MfaGate({ user, onVerified, onLogout }) {
@@ -106,7 +106,7 @@ export default function MfaGate({ user, onVerified, onLogout }) {
         {mode === 'intro' && (
           <>
             <p className="mt-3 text-sm leading-6 text-ink-slate">
-              Administrator accounts need a second step at sign-in. Install an authenticator app such as Google Authenticator,
+              Super Administrator and Finance Officer accounts need a second step at sign-in. Install an authenticator app such as Google Authenticator,
               Microsoft Authenticator or 1Password on your phone, then continue.
             </p>
             <Button onClick={startSetup} loading={busy} className="mt-6 w-full" size="lg">

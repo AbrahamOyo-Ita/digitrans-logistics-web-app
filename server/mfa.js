@@ -1,7 +1,8 @@
 import {getSupabaseAdmin,readSupabaseConfig} from './supabase.js';
-import {ADMIN_ROLE_IDS} from '../shared/roles.js';
+import {MFA_REQUIRED_ROLE_IDS} from '../shared/roles.js';
 
-// Two-factor authentication (TOTP authenticator apps) for administrative roles.
+// Two-factor authentication (TOTP authenticator apps) for the Super Administrator
+// and Finance Officer. Other staff positions sign in with their password only.
 // Supabase Auth issues `aal2` sessions once a verified factor has been
 // challenged, so the API trusts the JWT's `aal` claim, never client input.
 
@@ -22,7 +23,7 @@ export function verifiedTotpFactors(authUser){
  * (a factor exists but this session is only aal1) or 'enroll_required'.
  */
 export function mfaStateFor(role,authUser,aal,env=process.env){
-  if(!ADMIN_ROLE_IDS.includes(role))return null;
+  if(!MFA_REQUIRED_ROLE_IDS.includes(role))return null;
   if(verifiedTotpFactors(authUser).length)return aal==='aal2'?'verified':'challenge_required';
   return adminMfaRequired(env)?'enroll_required':'verified';
 }

@@ -8,6 +8,8 @@ export const ADMIN_ROLE_LABELS=Object.freeze({
  ops_officer:'Operations Officer',rider_manager:'Rider Manager',vendor_manager:'Vendor Manager',
  finance_officer:'Finance Officer',investment_manager:'Investment Manager',super_admin:'Super Administrator',
 });
+// Only these positions use an authenticator app at sign-in; other staff use their password.
+export const MFA_REQUIRED_ROLE_IDS=Object.freeze(['super_admin','finance_officer']);
 export const PUBLIC_SIGNUP_ROLES=Object.freeze(['customer','student','rider','vendor','investor']);
 
 export const ROLE_HOME=Object.freeze({

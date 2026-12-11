@@ -97,6 +97,7 @@ function fakeInvitationDependencies({lockedInvite,initialInvite}={}){
         state.queries.push({sql,values});
         if(sql.includes('SELECT i.id,i.email'))return initialInvite===undefined?invite:initialInvite;
         if(sql.includes('SELECT i.status,i.role'))return lockedInvite===undefined?invite:lockedInvite;
+        if(sql.includes("status='accepted'"))return undefined;
         throw new Error(`Unexpected invitation query: ${sql}`);
       },
       async run(...values){state.runs.push({sql,values});return {changes:1};},

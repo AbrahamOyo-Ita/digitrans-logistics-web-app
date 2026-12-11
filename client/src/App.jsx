@@ -306,7 +306,7 @@ export default function App({ initialPathname = null, initialSearch = "" }) {
         <Loading label="Opening your workspace…" />
       </div>
     );
-  } else if (workspace && user && ADMIN_ROLE_IDS.includes(user.role) && user.mfa !== "verified") {
+  } else if (workspace && user && ADMIN_ROLE_IDS.includes(user.role) && user.mfa && user.mfa !== "verified") {
     view = (
       <Suspense
         fallback={
@@ -362,6 +362,7 @@ export default function App({ initialPathname = null, initialSearch = "" }) {
           key={`${path}${location.hash}`}
           navigate={navigate}
           kind={path === "/vendor/invite" ? "vendor" : "admin"}
+          onAuthenticated={onAuthenticated}
         />
       </Suspense>
     );

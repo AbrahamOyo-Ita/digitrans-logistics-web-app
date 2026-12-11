@@ -324,8 +324,10 @@ router.post('/accept-admin-invite',async(req,res)=>{
   if(!parsed.success)return res.status(400).json({error:'Use a valid invitation link and a 12-character password with uppercase, lowercase, a number and a symbol.'});
   try{
     const result=await acceptAdminInvitation({...parsed.data,ip:req.ip,requestId:req.requestId,userAgent:String(req.get('user-agent')||'').slice(0,300)});
-    res.json({message:'Your password is set. Sign in to open your DigiTrans administrator workspace.',role:result.role});
+    const signedIn=await signInAfterInvite(req,res,result.email,parsed.data.password);
+    res.json({message:'Your password is set. Sign in to open your DigiTrans administrator workspace.',role:result.role,...(signedIn||{})});
   }catch(error){
+    if(error?.code==='invite_already_accepted')return res.status(409).json({error:error.message,alreadyAccepted:true});
     logger.warn('auth.admin_invitation_accept_failed',{requestId:req.requestId,status:error?.status||500});
     res.status(error?.status||400).json({error:error?.status?error.message:'This invitation could not be completed. Ask a DigiTrans Super Administrator to send a fresh invite.'});
   }
@@ -338,7 +340,8 @@ router.post('/accept-vendor-invite',async(req,res)=>{
   if(value!==String(confirmPassword||''))return res.status(400).json({error:'Passwords do not match.'});
   try{
     const result=await acceptVendorStaffInvite({memberId:memberId||invite,email,token,password:value},{ip:req.ip});
-    res.json({message:'Your password is set. Sign in to open the business workspace.',role:result.role});
+    const signedIn=await signInAfterInvite(req,res,result.email||String(email||'').trim().toLowerCase(),value);
+    res.json({message:'Your password is set. Sign in to open the business workspace.',role:result.role,...(signedIn||{})});
   }catch(error){
     logger.warn('auth.vendor_invite_accept_failed',{requestId:req.requestId,status:error?.status||500});
     res.status(error?.status||400).json({error:error?.status?error.message:'This invitation could not be completed. Ask the business owner to resend it.'});
@@ -362,14 +365,25 @@ router.post('/resend-verification',async(req,res)=>{
   res.json(generic);
 });
 
-router.post('/login',async(req,res)=>{
-  const identifier=String(req.body?.identifier||req.body?.email||'').trim(),password=String(req.body?.password||'');
-  if(!identifier||!password)return res.status(400).json({error:'Enter your email or phone number and password.'});
+async function signIn(req,res,identifier,password){
   const result=await loginSupabaseUser(identifier,password);
   req.authSession=result.session;
   const session=await createSession(result.user.id,req);setSession(res,session);
   const mfa=mfaStateFor(result.user.role,result.session.user,tokenAal(result.session.access_token));
-  res.json({user:{...await publicProfile(result.user.id),mfa},sessionExpiresAt:session.expires});
+  return {user:{...await publicProfile(result.user.id),mfa},sessionExpiresAt:session.expires};
+}
+
+// After an invite sets the password, open the workspace straight away so the
+// invitee never has to return to the (now used) email link.
+async function signInAfterInvite(req,res,email,password){
+  try{return await signIn(req,res,email,password);}
+  catch(error){logger.warn('auth.invite_auto_sign_in_failed',{requestId:req.requestId,status:error?.status||500});return null;}
+}
+
+router.post('/login',async(req,res)=>{
+  const identifier=String(req.body?.identifier||req.body?.email||'').trim(),password=String(req.body?.password||'');
+  if(!identifier||!password)return res.status(400).json({error:'Enter your email or phone number and password.'});
+  res.json(await signIn(req,res,identifier,password));
 });
 
 function tokenAal(token){try{return JSON.parse(Buffer.from(String(token).split('.')[1]||'','base64url').toString('utf8')).aal||null;}catch{return null;}}

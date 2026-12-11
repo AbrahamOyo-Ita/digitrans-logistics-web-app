@@ -89,7 +89,12 @@ test('Super Administrator invites, cancels, re-invites and onboards a new Super 
   assert.equal((await accept('short')).status,400);
   const accepted=await accept('ChiefPassword1!');
   assert.equal(accepted.status,200,JSON.stringify(accepted.data));
-  assert.equal((await accept('ChiefPassword1!')).status,400,'an invitation link works once');
+  // Setting the password signs the invitee straight in; 2FA setup follows in the workspace.
+  assert.equal(accepted.data.user.role,'super_admin');assert.equal(accepted.data.user.mfa,'enroll_required');
+  assert.ok(accepted.cookies.some(c=>c.startsWith('session=')),'accepting an invite opens a session');
+  const reopened=await accept('ChiefPassword1!');
+  assert.equal(reopened.status,409,'an invitation link works once');
+  assert.equal(reopened.data.alreadyAccepted,true);assert.match(reopened.data.error,/already set up/);
   const row=(await pg.query("SELECT role,status FROM public.users WHERE email='ceo@example.test'")).rows[0];
   assert.deepEqual(row,{role:'super_admin',status:'active'});
 
@@ -114,4 +119,16 @@ test('Super Administrator invites, cancels, re-invites and onboards a new Super 
   assert.equal((await call(`/ops/admin-users/${ceoId}/role`,{method:'PATCH',body:{role:'super_admin'}})).status,200);
   const audits=(await pg.query("SELECT action FROM public.audit_logs WHERE action LIKE 'admin.%' ORDER BY chain_sequence")).rows.map(r=>r.action);
   for(const action of ['admin.invitation_created','admin.invitation_sent','admin.invitation_revoked','admin.invitation_accepted','admin.role_changed'])assert.ok(audits.includes(action),action);
+
+  // 6. Other positions join with a password only: no authenticator app at any point.
+  const opsInvite=await call('/ops/admin-users',{body:{fullName:'Ops Lead',email:'ops@example.test',role:'ops_officer'}});
+  assert.equal(opsInvite.status,201,JSON.stringify(opsInvite.data));
+  const opsLink=linkOf(gotrue.emails.at(-1));
+  const opsAccepted=await call('/auth/accept-admin-invite',{cookie:null,body:{invitationId:opsLink.get('invite'),email:opsLink.get('email'),token:opsLink.get('token'),password:'OpsLeadPassword1!',confirmPassword:'OpsLeadPassword1!'}});
+  assert.equal(opsAccepted.status,200,JSON.stringify(opsAccepted.data));
+  assert.equal(opsAccepted.data.user.role,'ops_officer');assert.equal(opsAccepted.data.user.mfa,null);
+  const opsCookie=opsAccepted.cookies.map(c=>c.split(';')[0]).find(c=>c.startsWith('session='));
+  assert.equal((await call('/ops/dashboard',{cookie:opsCookie})).status,200,'the ops officer works straight after accepting');
+  const opsLogin=await call('/auth/login',{cookie:null,body:{email:'ops@example.test',password:'OpsLeadPassword1!'}});
+  assert.equal(opsLogin.status,200);assert.equal(opsLogin.data.user.mfa,null);
 });
